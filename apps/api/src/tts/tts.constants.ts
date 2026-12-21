@@ -16,6 +16,10 @@ export interface VerifiedTtsSpeaker {
 
 export const SARVAM_DEFAULT_ENDPOINT = 'https://api.sarvam.ai/text-to-speech';
 export const SARVAM_DEFAULT_MODEL = 'bulbul:v4-flash';
+export const SARVAM_STT_DEFAULT_ENDPOINT = 'https://api.sarvam.ai/speech-to-text';
+export const SARVAM_STT_DEFAULT_MODEL = 'saaras:v4';
+export const SARVAM_STT_FALLBACK_MODEL = 'saaras:v3';
+export const SARVAM_STT_MAX_BYTES = 10 * 1024 * 1024; // 10 MB
 export const SARVAM_MAX_TEXT_LENGTH = 2500;
 export const SARVAM_DEFAULT_TIMEOUT_MS = 25_000;
 export const SARVAM_DEFAULT_SAMPLE_RATE = 22050;

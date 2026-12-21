@@ -6,15 +6,12 @@ import {
   CheckCheck,
   Download,
   ExternalLink,
-  Languages,
   Pause,
   Play,
   X,
 } from 'lucide-react';
-import { conversationsApi, ragApi, type ConversationMessageItem } from '@/lib/api';
+import { conversationsApi, type ConversationMessageItem } from '@/lib/api';
 import { UI_TEXT, type AppLang } from '@/lib/i18n';
-
-const bubbleTranslationCache = new Map<string, string>();
 
 /* -------------------------------------------------------------------------- */
 /* Authenticated Media & PDF Page-1 Thumbnail Caches                          */
@@ -505,58 +502,6 @@ export function ChatMessageBubble({
 
   const [imageLightboxOpen, setImageLightboxOpen] = useState(false);
   const [pdfViewerOpen, setPdfViewerOpen] = useState(false);
-  const [translatedBody, setTranslatedBody] = useState<string | null>(null);
-  const [showOriginal, setShowOriginal] = useState(false);
-  const [translatingBubble, setTranslatingBubble] = useState(false);
-
-  // Auto-translate incoming text messages in Advocate chat when user switches UI to Hindi/English
-  useEffect(() => {
-    const raw = m.body?.trim();
-    if (!raw || m.isMine) {
-      setTranslatedBody(null);
-      return;
-    }
-    const devCount = (raw.match(/[\u0900-\u097F]/g) ?? []).length;
-    const latCount = (raw.match(/[A-Za-z]/g) ?? []).length;
-    const needsHi = lang === 'hi' && !(devCount > latCount && devCount >= 4) && latCount >= 3;
-    const needsEn = lang === 'en' && devCount >= 4;
-    if (!needsHi && !needsEn) {
-      setTranslatedBody(null);
-      return;
-    }
-
-    const cacheKey = `${m.id}:${lang}`;
-    const hit = bubbleTranslationCache.get(cacheKey);
-    if (hit) {
-      setTranslatedBody(hit);
-      setShowOriginal(false);
-      return;
-    }
-
-    let cancelled = false;
-    setTranslatingBubble(true);
-    void ragApi
-      .translate(raw, lang)
-      .then((res) => {
-        if (cancelled) return;
-        bubbleTranslationCache.set(cacheKey, res.translatedText);
-        setTranslatedBody(res.translatedText);
-        setShowOriginal(false);
-      })
-      .catch(() => {
-        if (!cancelled) setTranslatedBody(null);
-      })
-      .finally(() => {
-        if (!cancelled) setTranslatingBubble(false);
-      });
-
-    return () => {
-      cancelled = true;
-    };
-  }, [m.id, m.body, m.isMine, lang]);
-
-  const effectiveTextBody =
-    translatedBody && !showOriginal ? translatedBody : m.body;
 
   const isAdvocate = variant === 'advocate';
   const timeStr = formatMessageTime(m.createdAt);
@@ -912,9 +857,9 @@ export function ChatMessageBubble({
           </div>
         )}
 
-        {effectiveTextBody && (
+        {m.body && (
           <ExpandableMessageText
-            text={effectiveTextBody}
+            text={m.body}
             isMine={m.isMine}
             isAdvocate={isAdvocate}
             readMoreLabel={mt.readMore}
@@ -923,37 +868,9 @@ export function ChatMessageBubble({
           />
         )}
 
-        <div className="mt-1 flex items-center justify-between gap-2 text-[10.5px] opacity-75">
-          <div className="flex items-center gap-1">
-            {translatingBubble && (
-              <span className="inline-flex items-center gap-1 text-[10px]">
-                <Languages size={11} />
-                <span>{lang === 'hi' ? 'अनुवाद…' : 'Translating…'}</span>
-              </span>
-            )}
-            {!translatingBubble && translatedBody && (
-              <button
-                type="button"
-                onClick={() => setShowOriginal((v) => !v)}
-                className="inline-flex items-center gap-1 text-[10px] underline underline-offset-2 hover:opacity-100"
-              >
-                <Languages size={11} />
-                <span>
-                  {showOriginal
-                    ? lang === 'hi'
-                      ? 'हिन्दी देखें'
-                      : 'Show English'
-                    : lang === 'hi'
-                      ? 'मूल देखें'
-                      : 'Original'}
-                </span>
-              </button>
-            )}
-          </div>
-          <div className="flex items-center gap-1">
-            <span className="tabular-nums">{timeStr}</span>
-            {renderChecks()}
-          </div>
+        <div className="mt-1 flex items-center justify-end gap-1 text-[10.5px] opacity-75">
+          <span className="tabular-nums">{timeStr}</span>
+          {renderChecks()}
         </div>
       </div>
     </div>

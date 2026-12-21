@@ -3,6 +3,14 @@ import { LANGUAGE_ALIAS_MAP, SUPPORTED_TTS_LANGUAGES } from './tts.constants';
 const MARATHI_HINT_RE =
   /ळ|(?:^|[\s,.;:!?।])(आहे|आहेत|नाही|तुम्ही|मला|माझ्या|त्यांना|करून|साठी|झाले|असेल)(?=$|[\s,.;:!?।])/;
 
+const ROMAN_HINDI_TOKENS = new Set([
+  'namaste', 'namaskar', 'hoon', 'aapko', 'aapka', 'aapke', 'nahi', 'nahin',
+  'kya', 'kaise', 'kyun', 'mujhe', 'mera', 'meri', 'apne', 'apna', 'baare',
+  'mein', 'sakta', 'sakte', 'sakti', 'chahiye', 'batao', 'bataiye', 'samjhao',
+  'kanoon', 'kanooni', 'dastavez', 'shikayat', 'wapas', 'karun', 'karo', 'hain',
+  'hota', 'hoti', 'raha', 'rahi', 'baatein', 'bhasha', 'toh', 'aur', 'lekin',
+]);
+
 /**
  * Normalizes a requested language code (e.g. "hi", "hi-IN", "kn-IN", "en") into
  * a supported Sarvam BCP-47 code, or returns null if unsupported.
@@ -98,6 +106,15 @@ export function detectDominantLanguage(text: string, fallback = 'en-IN'): string
     return bestIndicCode;
   }
 
-  if (counts['en-IN'] > 0) return 'en-IN';
+  if (counts['en-IN'] > 0) {
+    // Catch Romanized Hindi / Hinglish text so Sarvam TTS pronounces it naturally in hi-IN
+    const words = text.toLowerCase().match(/[a-z]+/g) ?? [];
+    let hiHits = 0;
+    for (const w of words) {
+      if (ROMAN_HINDI_TOKENS.has(w)) hiHits++;
+    }
+    if (hiHits >= 3) return 'hi-IN';
+    return 'en-IN';
+  }
   return bestIndicCode ?? resolveSupportedLanguage(fallback) ?? 'en-IN';
 }

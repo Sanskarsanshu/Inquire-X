@@ -27,7 +27,20 @@ const DEFAULT_PREFS: TtsUserPreferences = {
  * Splits long assistant messages cleanly along sentence/paragraph boundaries
  * without cutting words or translating text.
  */
-export function splitTextIntoTtsChunks(raw: string, maxChars = MAX_CHUNK_CHARS): string[] {
+export interface TtsPlayOptions {
+  /** Split first 1-2 sentences as a short lead chunk & prefetch remaining chunks for ultra-low latency */
+  fastFirstChunk?: boolean;
+  /** Fires the exact millisecond real audio begins playing in the speaker */
+  onAudioStart?: () => void;
+  /** Fires when audio playback completes or stops */
+  onAudioEnd?: () => void;
+}
+
+export function splitTextIntoTtsChunks(
+  raw: string,
+  maxChars = MAX_CHUNK_CHARS,
+  fastFirstChunk = false,
+): string[] {
   const clean = raw
     .replace(/```[\s\S]*?```/g, ' ')
     .replace(/`([^`]+)`/g, '$1')
@@ -38,27 +51,31 @@ export function splitTextIntoTtsChunks(raw: string, maxChars = MAX_CHUNK_CHARS):
     .trim();
 
   if (!clean) return [];
-  if (clean.length <= maxChars) return [clean];
+  if (!fastFirstChunk && clean.length <= maxChars) return [clean];
 
   const sentences = clean.split(/(?<=[.!?।])\s+|\n+/).filter((s) => s.trim().length > 0);
   const chunks: string[] = [];
   let current = '';
+  const firstLimit = fastFirstChunk ? Math.min(240, maxChars) : maxChars;
 
   for (const s of sentences) {
     const piece = s.trim();
     if (!piece) continue;
-    if (piece.length > maxChars) {
+    const activeLimit = chunks.length === 0 ? firstLimit : maxChars;
+
+    if (piece.length > activeLimit) {
       if (current) {
         chunks.push(current);
         current = '';
       }
       // Hard wrap very long unbroken sentence at word boundaries
+      const wrapLimit = chunks.length === 0 ? firstLimit : maxChars;
       let start = 0;
       while (start < piece.length) {
-        let end = Math.min(piece.length, start + maxChars);
+        let end = Math.min(piece.length, start + wrapLimit);
         if (end < piece.length) {
           const sp = piece.lastIndexOf(' ', end);
-          if (sp > start + maxChars * 0.6) end = sp;
+          if (sp > start + wrapLimit * 0.55) end = sp;
         }
         chunks.push(piece.slice(start, end).trim());
         start = end;
@@ -68,7 +85,7 @@ export function splitTextIntoTtsChunks(raw: string, maxChars = MAX_CHUNK_CHARS):
 
     if (!current) {
       current = piece;
-    } else if (current.length + 1 + piece.length <= maxChars) {
+    } else if (current.length + 1 + piece.length <= activeLimit) {
       current = `${current} ${piece}`;
     } else {
       chunks.push(current);
@@ -159,6 +176,7 @@ export function useSarvamTts(isAuthenticated: boolean) {
       el.onerror = null;
       el.onpause = null;
       el.onplay = null;
+      el.onplaying = null;
       el.pause();
       el.removeAttribute('src');
       el.load();
@@ -215,8 +233,9 @@ export function useSarvamTts(isAuthenticated: boolean) {
       rawText: string,
       languageOverride?: string,
       speakerOverride?: string,
+      options?: TtsPlayOptions,
     ): Promise<boolean> => {
-      if (!prefs.enabled && !speakerOverride) return false;
+      if (!prefs.enabled && !speakerOverride && !options?.fastFirstChunk) return false;
 
       // If clicking the exact same message while playing or paused, toggle pause/resume
       if (activeMessageId === messageId && status === 'playing') {
@@ -235,7 +254,11 @@ export function useSarvamTts(isAuthenticated: boolean) {
       // Stop any previous message before starting the new one
       stop();
 
-      const chunks = splitTextIntoTtsChunks(rawText, config?.maxTextLength ?? MAX_CHUNK_CHARS);
+      const chunks = splitTextIntoTtsChunks(
+        rawText,
+        config?.maxTextLength ?? MAX_CHUNK_CHARS,
+        Boolean(options?.fastFirstChunk),
+      );
       if (chunks.length === 0) {
         setActiveMessageId(messageId);
         setStatus('error');
@@ -286,14 +309,29 @@ export function useSarvamTts(isAuthenticated: boolean) {
 
       const controller = new AbortController();
       abortRef.current = controller;
+      let firedStart = false;
 
       try {
+        // Prefetch pipeline: start fetching chunk i+1 while chunk i is playing for gapless playback
+        let nextChunkPromise: Promise<{ url: string; language: string }> | null = getChunkAudio(
+          0,
+          chunks[0],
+          controller.signal,
+        );
+
         for (let i = 0; i < chunks.length; i++) {
           if (sessionSeqRef.current !== seq) return false;
           if (i === 0) setStatus('loading');
 
-          const { url, language } = await getChunkAudio(i, chunks[i], controller.signal);
+          const { url, language } = await (nextChunkPromise ??
+            getChunkAudio(i, chunks[i], controller.signal));
           if (sessionSeqRef.current !== seq) return false;
+
+          // Immediately start prefetching the next chunk while this chunk plays
+          nextChunkPromise =
+            i + 1 < chunks.length
+              ? getChunkAudio(i + 1, chunks[i + 1], controller.signal)
+              : null;
 
           setActiveLanguage(language);
 
@@ -306,8 +344,13 @@ export function useSarvamTts(isAuthenticated: boolean) {
             audio.preload = 'auto';
             audioRef.current = audio;
 
-            audio.onplay = () => {
-              if (sessionSeqRef.current === seq) setStatus('playing');
+            audio.onplaying = () => {
+              if (sessionSeqRef.current !== seq) return;
+              setStatus('playing');
+              if (!firedStart) {
+                firedStart = true;
+                options?.onAudioStart?.();
+              }
             };
             audio.onpause = () => {
               if (sessionSeqRef.current === seq && !audio.ended) {
@@ -336,6 +379,7 @@ export function useSarvamTts(isAuthenticated: boolean) {
           setStatus('idle');
           setActiveMessageId(null);
           setActiveLanguage(null);
+          options?.onAudioEnd?.();
           return true;
         }
         return false;
@@ -350,10 +394,20 @@ export function useSarvamTts(isAuthenticated: boolean) {
               : 'Failed to generate audio.';
         setStatus('error');
         setErrorMessage(msg);
+        options?.onAudioEnd?.();
         return false;
       }
     },
-    [activeMessageId, config?.defaultSpeaker, config?.maxTextLength, pause, prefs, resume, status, stop],
+    [
+      activeMessageId,
+      config?.defaultSpeaker,
+      config?.maxTextLength,
+      pause,
+      prefs,
+      resume,
+      status,
+      stop,
+    ],
   );
 
   const previewVoice = useCallback(

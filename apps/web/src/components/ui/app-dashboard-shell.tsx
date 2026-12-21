@@ -547,10 +547,10 @@ export function AppDashboardShell({
               <InitialsAvatar name={user.name} size={30} />
               {!isCollapsed && (
                 <span className="min-w-0 flex-1">
-                  <span className="block truncate text-[13px] font-medium leading-tight">
+                  <span className="block truncate text-[13px] font-medium leading-snug">
                     {user.name}
                   </span>
-                  <span className="block truncate text-[11px] leading-tight text-[color:var(--bjork-text-muted)]">
+                  <span className="block truncate text-[11px] leading-snug text-[color:var(--bjork-text-muted)]">
                     {workspace.plan}
                   </span>
                 </span>

@@ -3,8 +3,8 @@
 @tailwind utilities;
 
 :root {
-  --font-inter: 'Inter', system-ui, -apple-system, sans-serif;
-  --font-devanagari: 'Noto Sans Devanagari', sans-serif;
+  --font-inter: 'Inter';
+  --font-devanagari: 'Noto Sans Devanagari';
   --background: 60 14% 96.5%;
   --foreground: 0 0% 6.7%;
   --card: 0 0% 100%;
@@ -42,8 +42,19 @@ body {
   min-height: 100%;
   background-color: var(--bg);
   color: var(--ink);
+  font-family: var(--font-inter), var(--font-devanagari), system-ui, -apple-system, sans-serif;
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  font-synthesis-weight: none;
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
+}
+
+button,
+input,
+select,
+textarea {
+  font-family: inherit;
 }
 
 /* Exact Dot-Matrix Hands Hero Styles */

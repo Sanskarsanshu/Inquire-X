@@ -141,8 +141,8 @@ const NOTICES_BY_LANG = {
     },
     {
       id: 'un3',
-      title: 'Bilingual AI & Voice Enabled',
-      body: 'Switch between English and Hindi anytime — both the interface and AI answers adapt instantly.',
+      title: 'Auto-Detect Bilingual AI',
+      body: 'Write in English, Hindi, or Hinglish anytime — the AI automatically replies in your message’s language while UI language controls the interface only.',
       time: 'Tip',
     },
   ],
@@ -161,8 +161,8 @@ const NOTICES_BY_LANG = {
     },
     {
       id: 'un3',
-      title: 'द्विभाषी एआई और वॉइस सक्रिय',
-      body: 'किसी भी समय English और हिन्दी के बीच बदलें — पूरा इंटरफ़ेस और एआई उत्तर तुरंत बदल जाते हैं।',
+      title: 'स्वतः भाषा पहचान वाला एआई',
+      body: 'अंग्रेज़ी, हिन्दी या हिंग्लिश में पूछें — एआई स्वतः आपके प्रश्न की भाषा में उत्तर देता है, और भाषा टॉगल केवल इंटरफ़ेस बदलता है।',
       time: 'सुझाव',
     },
   ],
@@ -233,11 +233,6 @@ export default function CorbelUserPortal({
   const [recentsOpen, setRecentsOpen] = useState(true);
   const [chatDraft, setChatDraft] = useState('');
   const [chatAsking, setChatAsking] = useState(false);
-  const [msgTranslations, setMsgTranslations] = useState<
-    Record<string, Partial<Record<UserLang, string>>>
-  >({});
-  const [translatingIds, setTranslatingIds] = useState<Record<string, boolean>>({});
-  const inFlightTranslationsRef = useRef<Set<string>>(new Set());
   const [voiceAutoSend, setVoiceAutoSend] = useState(true);
   const [voiceModeOpen, setVoiceModeOpen] = useState(false);
   const [voiceGenderFilter, setVoiceGenderFilter] = useState<'all' | 'female' | 'male'>('all');
@@ -582,7 +577,8 @@ export default function CorbelUserPortal({
   const sendQuestion = async (
     rawText: string,
     attachedFiles: File[] = [],
-  ): Promise<{ messageId: string; text: string } | null> => {
+    spokenLanguage?: 'en' | 'hi' | 'mixed',
+  ): Promise<{ messageId: string; text: string; language?: 'en' | 'hi' | 'mixed' } | null> => {
     const trimmed = rawText.trim();
     if ((!trimmed && attachedFiles.length === 0) || !activeConv || chatAsking) return null;
 
@@ -631,11 +627,20 @@ export default function CorbelUserPortal({
           ? focusedWithinThisChat
           : chatDocIdsAfterUpload;
 
+    const detectedInputLang: 'en' | 'hi' =
+      spokenLanguage === 'hi' || spokenLanguage === 'mixed'
+        ? 'hi'
+        : spokenLanguage === 'en'
+          ? 'en'
+          : /[\u0900-\u097F]/.test(effectiveQuestion)
+            ? 'hi'
+            : 'en';
+
     const userMsg: ChatMessage = {
       id: `u-${Date.now()}`,
       role: 'user',
       text: effectiveQuestion,
-      language: lang,
+      language: detectedInputLang,
       timestamp: nowLabel,
     };
 
@@ -658,7 +663,7 @@ export default function CorbelUserPortal({
     }, 30);
 
     // Route BOTH private-document RAG queries AND general legal queries through backend
-    // so Sarvam-105B responds fluently in Hindi or English matching the selected language.
+    // with language: 'auto' so the AI detects each user message's language independently of UI language.
     if (authUser) {
       setChatAsking(true);
       try {
@@ -671,7 +676,7 @@ export default function CorbelUserPortal({
 
         const ragRes = await ragApi.chat({
           message: effectiveQuestion,
-          language: lang,
+          language: spokenLanguage ?? 'auto',
           responseStyle: apiStyle,
           documentIds: effectiveDocIdsForThisChat,
         });
@@ -692,7 +697,7 @@ export default function CorbelUserPortal({
         setConversations((prev) =>
           prev.map((c) => (c.id === convId ? { ...c, messages: [...c.messages, botMsg] } : c)),
         );
-        return { messageId: botMsg.id, text: botMsg.text };
+        return { messageId: botMsg.id, text: botMsg.text, language: botMsg.language };
       } catch (err) {
         if (!chatAbortRef.current) {
           if (effectiveDocIdsForThisChat.length > 0) {
@@ -715,7 +720,7 @@ export default function CorbelUserPortal({
       }
     }
 
-    const reply = buildPreviewAssistantReply(effectiveQuestion, lang, responseStyle);
+    const reply = buildPreviewAssistantReply(effectiveQuestion, detectedInputLang, responseStyle);
     const botMsg: ChatMessage = {
       id: `a-${Date.now() + 1}`,
       role: 'assistant',
@@ -729,7 +734,7 @@ export default function CorbelUserPortal({
     window.setTimeout(() => {
       chatEndRef.current?.scrollIntoView({ behavior: reduce ? 'auto' : 'smooth' });
     }, 40);
-    return { messageId: botMsg.id, text: botMsg.text };
+    return { messageId: botMsg.id, text: botMsg.text, language: botMsg.language };
   };
 
   const handleStopGenerating = () => {
@@ -740,10 +745,11 @@ export default function CorbelUserPortal({
 
   const voice = useVoiceInput({
     language: lang,
+    useAutoStt: Boolean(authUser),
     onTranscriptChange: (spoken) => setChatDraft(spoken),
-    onFinalTranscript: (spoken) => {
+    onFinalTranscript: (spoken, detectedLang) => {
       if (voiceAutoSend && spoken.trim()) {
-        void sendQuestion(spoken);
+        void sendQuestion(spoken, [], detectedLang);
       }
     },
     onError: (msg) => toast(msg),
@@ -756,67 +762,6 @@ export default function CorbelUserPortal({
     tts.stop();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [activeConvId, view]);
-
-  // Automatically translate existing AI assistant messages in the active chat when toggling EN <-> HI
-  useEffect(() => {
-    if (!authUser || view !== 'assistant' || !activeConv) return;
-    let cancelled = false;
-
-    const needsTranslation = (msg: ChatMessage): boolean => {
-      if (msg.role !== 'assistant' || !msg.text.trim()) return false;
-      const devCount = (msg.text.match(/[\u0900-\u097F]/g) ?? []).length;
-      const latCount = (msg.text.match(/[A-Za-z]/g) ?? []).length;
-      if (lang === 'hi') {
-        // Already predominantly Hindi
-        if (devCount > latCount && devCount >= 8) return false;
-        return true;
-      }
-      // English selected: translate only if message contains Hindi Devanagari script
-      return devCount >= 6;
-    };
-
-    const targets = activeConv.messages.filter((m) => {
-      if (!needsTranslation(m)) return false;
-      if (msgTranslations[m.id]?.[lang]) return false;
-      const key = `${m.id}:${lang}`;
-      return !inFlightTranslationsRef.current.has(key);
-    });
-
-    if (targets.length === 0) return;
-
-    for (const msg of targets) {
-      const key = `${msg.id}:${lang}`;
-      inFlightTranslationsRef.current.add(key);
-      setTranslatingIds((prev) => ({ ...prev, [msg.id]: true }));
-
-      void ragApi
-        .translate(msg.text, lang)
-        .then((res) => {
-          if (cancelled) return;
-          setMsgTranslations((prev) => ({
-            ...prev,
-            [msg.id]: { ...(prev[msg.id] ?? {}), [lang]: res.translatedText },
-          }));
-        })
-        .catch(() => {
-          // Keep original text silently on transient failure
-        })
-        .finally(() => {
-          inFlightTranslationsRef.current.delete(key);
-          if (!cancelled) {
-            setTranslatingIds((prev) => {
-              const next = { ...prev };
-              delete next[msg.id];
-              return next;
-            });
-          }
-        });
-    }
-
-    return () => {
-      cancelled = true;
-    };
-  }, [authUser, view, activeConv, lang, msgTranslations]);
 
   const isEmptyDraftChat = (c: ChatConversation) =>
     c.messages.length === 0 && (c.documentIds?.length ?? 0) === 0;
@@ -1382,6 +1327,7 @@ export default function CorbelUserPortal({
       <BlockButton
         variant="secondary"
         size="sm"
+        className="min-w-[88px] justify-center"
         onClick={() => {
           const next = lang === 'en' ? 'hi' : 'en';
           updateLang(next);
@@ -1570,14 +1516,7 @@ export default function CorbelUserPortal({
                     </div>
                   ) : (
                     <div className="mx-auto max-w-3xl space-y-7 pb-4">
-                      {activeConv?.messages.map((msg) => {
-                        const displayedText =
-                          msg.role === 'assistant'
-                            ? msgTranslations[msg.id]?.[lang] || msg.text
-                            : msg.text;
-                        const isTranslating = Boolean(translatingIds[msg.id]);
-
-                        return (
+                      {activeConv?.messages.map((msg) => (
                         <div
                           key={msg.id}
                           className={`flex ${msg.role === 'user' ? 'justify-end' : 'justify-start'}`}
@@ -1588,23 +1527,13 @@ export default function CorbelUserPortal({
                             </div>
                           ) : (
                             <div className="w-full space-y-2.5">
-                              {/* Prominent, clean, borderless AI answer directly on the canvas */}
+                              {/* Prominent, clean, borderless AI answer directly on the canvas — never mutated on UI language toggle */}
                               <div className="flex items-start gap-3">
                                 <span className="mt-1 grid size-6 shrink-0 place-items-center rounded-full bg-[var(--bjork-accent-soft)] text-[color:var(--blk-accent-ink)]">
                                   <Scale size={12} aria-hidden="true" />
                                 </span>
                                 <div className="min-w-0 flex-1 space-y-2.5">
-                                  {isTranslating && (
-                                    <p className="inline-flex items-center gap-1.5 text-[11.5px] font-medium text-[color:var(--bjork-text-muted)]">
-                                      <Loader2 size={12} className="animate-spin" />
-                                      <span>
-                                        {lang === 'hi'
-                                          ? 'हिन्दी में अनुवाद हो रहा है…'
-                                          : 'Translating to English…'}
-                                      </span>
-                                    </p>
-                                  )}
-                                  {renderProminentAnswer(displayedText)}
+                                  {renderProminentAnswer(msg.text)}
 
                                   <div className="flex flex-wrap items-center gap-0.5 pt-1 opacity-80 transition-opacity hover:opacity-100">
                                     {tts.prefs.enabled && (() => {
@@ -1677,7 +1606,7 @@ export default function CorbelUserPortal({
                                             <BlockButton
                                               variant="ghost"
                                               size="sm"
-                                              onClick={() => void tts.play(msg.id, displayedText)}
+                                              onClick={() => void tts.play(msg.id, msg.text)}
                                             >
                                               <RotateCcw />
                                               <span>{t.chat.retry}</span>
@@ -1686,7 +1615,7 @@ export default function CorbelUserPortal({
                                             <BlockButton
                                               variant="ghost"
                                               size="sm"
-                                              onClick={() => void tts.play(msg.id, displayedText)}
+                                              onClick={() => void tts.play(msg.id, msg.text)}
                                             >
                                               <Volume2 />
                                               <span>{t.chat.listen}</span>
@@ -1701,7 +1630,7 @@ export default function CorbelUserPortal({
                                               const nextLang = e.target.value;
                                               tts.updatePrefs({ language: nextLang });
                                               if (isPlaying || isPaused) {
-                                                void tts.play(msg.id, displayedText, nextLang);
+                                                void tts.play(msg.id, msg.text, nextLang);
                                               }
                                             }}
                                             className="h-7 rounded-lg border border-transparent bg-transparent px-1.5 text-[11px] font-medium text-[color:var(--bjork-text-muted)] outline-none transition-colors hover:border-[color:var(--bjork-border)] hover:bg-[var(--bjork-surface-hover)] hover:text-[color:var(--bjork-text)]"
@@ -1726,7 +1655,7 @@ export default function CorbelUserPortal({
                                       variant="ghost"
                                       size="sm"
                                       onClick={() => {
-                                        void navigator.clipboard?.writeText(displayedText);
+                                        void navigator.clipboard?.writeText(msg.text);
                                         toast(t.chat.copied);
                                       }}
                                     >
@@ -1788,8 +1717,7 @@ export default function CorbelUserPortal({
                             </div>
                           )}
                         </div>
-                        );
-                      })}
+                      ))}
                       {chatAsking && (
                         <p className="pl-8 text-[13.5px] text-[color:var(--bjork-text-muted)]">
                           {activeChatDocs.length > 0 ? t.chat.searchingDocs : t.chat.thinking}
@@ -1951,7 +1879,7 @@ export default function CorbelUserPortal({
             <div className="flex flex-col gap-5">
               <div className="flex flex-wrap items-end justify-between gap-3">
                 <div>
-                  <h1 className="text-[24px] font-bold leading-none tracking-[-0.02em]">
+                  <h1 className="text-[24px] font-bold leading-[1.25] tracking-[-0.02em]">
                     {t.matters.title}
                   </h1>
                   <p className="mt-2 text-[13px] text-[color:var(--bjork-text-muted)]">
@@ -2080,7 +2008,7 @@ export default function CorbelUserPortal({
           {view === 'consultations' && (
             <div className="flex flex-col gap-5">
               <div>
-                <h1 className="text-[24px] font-bold leading-none tracking-[-0.02em]">
+                <h1 className="text-[24px] font-bold leading-[1.25] tracking-[-0.02em]">
                   {t.legalAid.title}
                 </h1>
                 <p className="mt-2 text-[13px] text-[color:var(--bjork-text-muted)]">
@@ -2143,7 +2071,7 @@ export default function CorbelUserPortal({
           {view === 'saved' && (
             <div className="flex flex-col gap-5">
               <div>
-                <h1 className="text-[24px] font-bold leading-none tracking-[-0.02em]">
+                <h1 className="text-[24px] font-bold leading-[1.25] tracking-[-0.02em]">
                   {t.saved.title}
                 </h1>
                 <p className="mt-2 text-[13px] text-[color:var(--bjork-text-muted)]">
@@ -2220,7 +2148,7 @@ export default function CorbelUserPortal({
           {view === 'settings' && (
             <div className="flex max-w-4xl flex-col gap-5">
               <div>
-                <h1 className="text-[24px] font-bold leading-none tracking-[-0.02em]">
+                <h1 className="text-[24px] font-bold leading-[1.25] tracking-[-0.02em]">
                   {t.settings.title}
                 </h1>
                 <p className="mt-2 text-[13px] text-[color:var(--bjork-text-muted)]">
@@ -2242,8 +2170,8 @@ export default function CorbelUserPortal({
                     <p className="text-[13.5px] font-medium">{t.settings.interfaceLanguage}</p>
                     <p className="text-xs text-[color:var(--bjork-text-muted)]">
                       {lang === 'hi'
-                        ? 'पूरे ऐप और एआई उत्तरों की भाषा English या हिन्दी में बदलें।'
-                        : 'Switch the entire workspace UI and AI responses between English and Hindi.'}
+                        ? 'केवल ऐप इंटरफ़ेस की भाषा बदलें। पुरानी चैट अपनी मूल भाषा में रहती हैं और एआई स्वतः आपके प्रश्न की भाषा में उत्तर देता है।'
+                        : 'Switch the application interface between English and Hindi. Existing chats stay in their original language, and the AI automatically replies in the language of each message.'}
                     </p>
                   </div>
                   <Segmented<UserLang>
@@ -2750,7 +2678,7 @@ export default function CorbelUserPortal({
         <CorbelSheet
           open={Boolean(inspectedCitation)}
           onClose={() => setInspectedCitation(null)}
-          title="Cited Source Inspection"
+          title={lang === 'hi' ? 'स्रोत उद्धरण जाँच' : 'Cited Source Inspection'}
           footer={
             inspectedCitation &&
             inspectedCitation.sourceUrl &&
@@ -2761,13 +2689,17 @@ export default function CorbelUserPortal({
                 rel="noopener noreferrer"
                 className="cb-btn cb-btn-ink"
               >
-                <span>Open Official Portal</span>
+                <span>{t.legalAid.openPortal}</span>
                 <ArrowUpRight size={14} />
               </a>
             ) : (
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[color:var(--bjork-text-muted)]">
                 <Lock size={13} />
-                <span>Private User Vault · Strictly visible only to you</span>
+                <span>
+                  {lang === 'hi'
+                    ? 'निजी दस्तावेज़ वॉल्ट · केवल आपको दृश्यमान'
+                    : 'Private User Vault · Strictly visible only to you'}
+                </span>
               </span>
             )
           }
@@ -2780,13 +2712,13 @@ export default function CorbelUserPortal({
                 </p>
                 <p className="text-base font-semibold">{inspectedCitation.title}</p>
                 <p className="text-xs text-[color:var(--bjork-text-muted)]">
-                  {inspectedCitation.authority} · {inspectedCitation.section} · Page{' '}
-                  {inspectedCitation.page}
+                  {inspectedCitation.authority} · {inspectedCitation.section} ·{' '}
+                  {lang === 'hi' ? 'पृष्ठ' : 'Page'} {inspectedCitation.page}
                 </p>
               </div>
               <div className="space-y-1.5">
                 <h3 className="font-mono text-[10.5px] font-semibold uppercase tracking-wider text-[color:var(--bjork-text-soft)]">
-                  Retrieved Passage
+                  {lang === 'hi' ? 'प्राप्त अंश' : 'Retrieved Passage'}
                 </h3>
                 <p className="whitespace-pre-wrap text-sm leading-relaxed">
                   {inspectedCitation.excerpt}
@@ -2949,7 +2881,6 @@ export default function CorbelUserPortal({
           open={voiceModeOpen}
           onClose={() => setVoiceModeOpen(false)}
           lang={lang}
-          onToggleLang={(next) => updateLang(next)}
           speakers={tts.config?.speakers ?? []}
           selectedSpeaker={tts.prefs.speaker}
           onSelectSpeaker={(speakerId) => {
@@ -2957,9 +2888,12 @@ export default function CorbelUserPortal({
             tts.updatePrefs({ speaker: speakerId });
           }}
           attachedFileCount={activeChatDocs.length}
-          onAskQuestion={(spoken) => sendQuestion(spoken)}
-          onSpeakReply={(messageId, text, langCode) =>
-            tts.play(messageId, text, langCode, tts.prefs.speaker)
+          onAskQuestion={(spoken, detectedLang) => sendQuestion(spoken, [], detectedLang)}
+          onSpeakReply={(messageId, text, langCode, onAudioStart) =>
+            tts.play(messageId, text, langCode, tts.prefs.speaker, {
+              fastFirstChunk: true,
+              onAudioStart,
+            })
           }
           onStopSpeaking={tts.stop}
         />

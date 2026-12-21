@@ -697,7 +697,7 @@ export interface RagCitationItem {
 export interface RagChatResponse {
   grounded: boolean;
   usedPrivateDocuments: boolean;
-  language: 'en' | 'hi';
+  language: 'en' | 'hi' | 'mixed';
   responseStyle: 'SIMPLE' | 'STANDARD' | 'DETAILED';
   text: string;
   citations: RagCitationItem[];
@@ -749,7 +749,7 @@ export const ragApi = {
 
   chat(input: {
     message: string;
-    language: 'en' | 'hi';
+    language?: 'auto' | 'en' | 'hi' | 'mixed';
     responseStyle: 'SIMPLE' | 'STANDARD' | 'DETAILED';
     documentIds?: string[];
   }) {
@@ -798,9 +798,67 @@ export interface TtsConfigResponse {
   speakers: TtsSpeakerOption[];
 }
 
+export interface TtsTranscribeResponse {
+  transcript: string;
+  languageCode: string;
+  language: 'en' | 'hi' | 'mixed';
+  languageProbability: number | null;
+  model: string;
+}
+
 export const ttsApi = {
   config() {
     return request<TtsConfigResponse>('/tts/config');
+  },
+
+  async transcribe(
+    audioBlob: Blob,
+    fileName = 'speech.webm',
+    signal?: AbortSignal,
+    retryOn401 = true,
+  ): Promise<TtsTranscribeResponse> {
+    const csrf = await ensureCsrfToken();
+    const form = new FormData();
+    form.append('file', audioBlob, fileName);
+
+    const headers: Record<string, string> = { Accept: 'application/json' };
+    if (csrf) headers['X-CSRF-Token'] = csrf;
+
+    const res = await fetch(`${API_BASE_URL}/tts/transcribe`, {
+      method: 'POST',
+      credentials: 'include',
+      headers,
+      body: form,
+      signal,
+    });
+
+    if (res.status === 401 && retryOn401) {
+      const refreshRes = await fetch(`${API_BASE_URL}/auth/refresh`, {
+        method: 'POST',
+        credentials: 'include',
+      });
+      if (refreshRes.ok) {
+        return ttsApi.transcribe(audioBlob, fileName, signal, false);
+      }
+    }
+
+    const json = (await res.json().catch(() => ({}))) as {
+      success?: boolean;
+      data?: TtsTranscribeResponse;
+      error?: { code?: string; message?: string };
+      message?: string;
+    };
+
+    if (!res.ok || json.success === false || !json.data) {
+      const message =
+        json.error?.message ||
+        (typeof json.message === 'string'
+          ? json.message
+          : 'Unable to transcribe speech audio.');
+      throw new ApiClientError(res.status, json.error?.code || 'STT_ERROR', message);
+    }
+
+    return json.data;
   },
 
   async speak(input: {

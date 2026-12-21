@@ -273,14 +273,21 @@ export const BJORK_SHELL_CSS = `
 .bjork-root[data-palette="mono"][data-theme="dark"] {
   --bjork-bg: #0b0b0b;
   --bjork-surface: #141414;
+  --bjork-surface-muted: rgba(20, 20, 20, 0.94);
   --bjork-surface-hover: #1c1c1c;
   --bjork-surface-active: #252525;
   --bjork-panel: #101010;
+  --bjork-menu: rgba(20, 20, 20, 0.98);
+  --bjork-field: rgba(20, 20, 20, 0.96);
+  --bjork-field-muted: rgba(16, 16, 16, 0.65);
+  --bjork-field-inset: rgba(9, 9, 9, 0.8);
   --bjork-border: #262626;
+  --bjork-border-muted: #1b1b1b;
   --bjork-border-strong: #3a3a3a;
   --bjork-accent: #ededeb;
   --bjork-accent-hover: #ffffff;
   --bjork-accent-soft: rgba(237, 237, 235, 0.12);
+  --bjork-accent-muted: rgba(237, 237, 235, 0.24);
   --blk-accent-ink: #ffffff;
   --blk-accent-fill: #ededeb;
   --blk-accent-fill-ink: #0e0e0e;
@@ -315,14 +322,21 @@ export const BJORK_SHELL_CSS = `
 .bjork-root[data-palette="pastel"][data-theme="dark"] {
   --bjork-bg: #0c1216;
   --bjork-surface: #152028;
+  --bjork-surface-muted: rgba(21, 32, 40, 0.94);
   --bjork-surface-hover: #1b2933;
   --bjork-surface-active: #233542;
   --bjork-panel: #10181f;
+  --bjork-menu: rgba(18, 28, 35, 0.98);
+  --bjork-field: rgba(18, 28, 35, 0.96);
+  --bjork-field-muted: rgba(15, 24, 30, 0.65);
+  --bjork-field-inset: rgba(10, 16, 20, 0.8);
   --bjork-border: #22323d;
+  --bjork-border-muted: #19262f;
   --bjork-border-strong: #324756;
   --bjork-accent: #79b6e3;
   --bjork-accent-hover: #97c8ec;
   --bjork-accent-soft: rgba(121, 182, 227, 0.16);
+  --bjork-accent-muted: rgba(121, 182, 227, 0.28);
   --blk-accent-ink: #a9d2f1;
   --blk-accent-fill: #79b6e3;
   --blk-accent-fill-ink: #0d1922;
@@ -357,14 +371,21 @@ export const BJORK_SHELL_CSS = `
 .bjork-root[data-palette="ocean"][data-theme="dark"] {
   --bjork-bg: #0a1118;
   --bjork-surface: #121e2b;
+  --bjork-surface-muted: rgba(18, 30, 43, 0.94);
   --bjork-surface-hover: #182738;
   --bjork-surface-active: #203349;
   --bjork-panel: #0e1721;
+  --bjork-menu: rgba(16, 27, 39, 0.98);
+  --bjork-field: rgba(16, 27, 39, 0.96);
+  --bjork-field-muted: rgba(13, 22, 32, 0.65);
+  --bjork-field-inset: rgba(9, 15, 22, 0.8);
   --bjork-border: #1e3145;
+  --bjork-border-muted: #162535;
   --bjork-border-strong: #2c4661;
   --bjork-accent: #68b0e2;
   --bjork-accent-hover: #8ac4ec;
   --bjork-accent-soft: rgba(104, 176, 226, 0.16);
+  --bjork-accent-muted: rgba(104, 176, 226, 0.28);
   --blk-accent-ink: #9fcbef;
   --blk-accent-fill: #68b0e2;
   --blk-accent-fill-ink: #0a1520;
@@ -399,14 +420,21 @@ export const BJORK_SHELL_CSS = `
 .bjork-root[data-palette="sage"][data-theme="dark"] {
   --bjork-bg: #0c120f;
   --bjork-surface: #141e18;
+  --bjork-surface-muted: rgba(20, 30, 24, 0.94);
   --bjork-surface-hover: #1a2820;
   --bjork-surface-active: #22352a;
   --bjork-panel: #101713;
+  --bjork-menu: rgba(18, 28, 22, 0.98);
+  --bjork-field: rgba(18, 28, 22, 0.96);
+  --bjork-field-muted: rgba(14, 22, 17, 0.65);
+  --bjork-field-inset: rgba(9, 15, 11, 0.8);
   --bjork-border: #203127;
+  --bjork-border-muted: #17241d;
   --bjork-border-strong: #2e4739;
   --bjork-accent: #8fd1ad;
   --bjork-accent-hover: #a8dec0;
   --bjork-accent-soft: rgba(143, 209, 173, 0.16);
+  --bjork-accent-muted: rgba(143, 209, 173, 0.28);
   --blk-accent-ink: #b9e3c8;
   --blk-accent-fill: #8fd1ad;
   --blk-accent-fill-ink: #0c1a12;

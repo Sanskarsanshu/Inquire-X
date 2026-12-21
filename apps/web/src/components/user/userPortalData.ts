@@ -1,4 +1,5 @@
 export type UserLang = 'en' | 'hi';
+export type MessageLang = 'en' | 'hi' | 'mixed';
 export type ResponseStyle = 'SIMPLE' | 'DETAILED' | 'STEP_BY_STEP';
 
 export interface LegalCitation {
@@ -18,7 +19,7 @@ export interface ChatMessage {
   id: string;
   role: 'user' | 'assistant';
   text: string;
-  language: UserLang;
+  language: MessageLang;
   status?: 'ANSWERED' | 'INSUFFICIENT_EVIDENCE';
   citations?: LegalCitation[];
   limitations?: string;
@@ -286,11 +287,12 @@ export const LEGAL_GLOSSARY: { term: string; hindi: string; explanation: string 
  */
 export function buildPreviewAssistantReply(
   question: string,
-  lang: UserLang,
+  _uiLang: UserLang,
   style: ResponseStyle,
 ): Omit<ChatMessage, 'id' | 'role' | 'timestamp'> {
   const q = question.toLowerCase();
-  const isHindi = lang === 'hi' || /[\u0900-\u097F]/.test(question);
+  // Detect response language strictly from the user's message (independent of UI language)
+  const isHindi = /[\u0900-\u097F]/.test(question);
   const outLang: UserLang = isHindi ? 'hi' : 'en';
 
   const stylePrefix =

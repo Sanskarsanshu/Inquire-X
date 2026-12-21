@@ -66,6 +66,89 @@ const SUMMARY_INTENT_RE =
 const GREETING_RE =
   /^(hi+|hello+|hey+|namaste|namaskar|hlo|good\s+(morning|afternoon|evening)|नमस्ते|नमस्कार|हेलो|हाय)[\s!.,?]*$/i;
 
+export type ConversationLanguage = 'en' | 'hi' | 'mixed';
+
+const HINGLISH_STRONG_MARKERS = new Set([
+  'kya', 'kaise', 'kaisa', 'kaisi', 'kab', 'kahan', 'kyun', 'kyunki', 'kyon',
+  'mera', 'meri', 'mere', 'mujhe', 'mujhko', 'humko', 'humara', 'hamara', 'hamare',
+  'apna', 'apne', 'apni', 'tera', 'teri', 'tere', 'aap', 'aapka', 'aapke', 'aapki', 'aapko',
+  'tum', 'tumhara', 'tumhe', 'tumko', 'nahi', 'nahin', 'mat',
+  'hai', 'hain', 'tha', 'thi', 'the', 'ho', 'hoon', 'hun', 'hu', 'hoga', 'hogi', 'honge',
+  'karo', 'karna', 'karni', 'karne', 'karein', 'karun', 'karen', 'kijiye',
+  'bata', 'batao', 'bataiye', 'bataye', 'batana', 'samjha', 'samjhao', 'samjhaiye',
+  'chahiye', 'chahie', 'chahte', 'chahta', 'chahti', 'jaanna', 'janna',
+  'milega', 'milegi', 'dega', 'dijiye', 'dena', 'lena', 'wala', 'wali', 'wale',
+  'mein', 'lekin', 'agar', 'phir', 'abhi', 'yeh', 'woh', 'iska', 'iske', 'uska', 'uski', 'unke',
+  'kitna', 'kitne', 'kitni', 'baare', 'bare', 'baat', 'baatein', 'bhasha',
+  'paise', 'paisa', 'kiraya', 'makaan', 'malik', 'vakil', 'kanoon', 'kanooni',
+  'shikayat', 'talaq', 'talaak', 'namaste', 'namaskar', 'dhanyavaad', 'shukriya',
+  'haan', 'wapas', 'likha', 'dastavez', 'madad', 'zaroorat', 'kuch', 'bahut', 'bohot',
+  'bhi', 'sab', 'toh', 'raha', 'rahi', 'rahe', 'rahega', 'hota', 'hoti', 'hote',
+  'sakta', 'sakti', 'sakte', 'padega', 'pehle', 'baad', 'liye', 'jaise', 'aur',
+]);
+
+const HINGLISH_UNAMBIGUOUS = new Set([
+  'kya', 'kaise', 'kyun', 'kyon', 'batao', 'bataiye', 'batana', 'samjhao', 'samjhaiye',
+  'chahiye', 'nahi', 'nahin', 'mujhe', 'mera', 'meri', 'apne', 'apna', 'apni',
+  'aapko', 'aapka', 'aapke', 'tumhara', 'namaste', 'namaskar', 'shukriya', 'dhanyavaad',
+  'karun', 'karo', 'karna', 'kijiye', 'sakte', 'sakta', 'sakti', 'wapas', 'baare',
+  'hoon', 'madad',
+]);
+
+const ENGLISH_GRAMMAR_WORDS = new Set([
+  'what', 'how', 'why', 'where', 'when', 'who', 'which', 'tell', 'explain', 'please',
+  'can', 'could', 'would', 'should', 'does', 'did', 'doing', 'are', 'is', 'was', 'were',
+  'you', 'your', 'my', 'the', 'about', 'for', 'with', 'from', 'have', 'has', 'need',
+  'help', 'rights', 'rules', 'under', 'law', 'legal', 'file', 'check', 'give', 'summarize',
+]);
+
+export function detectConversationLanguage(rawText: string): ConversationLanguage {
+  const text = rawText.trim();
+  if (!text) return 'en';
+
+  const devChars = (text.match(/[\u0900-\u097F]/g) ?? []).length;
+  const latChars = (text.match(/[A-Za-z]/g) ?? []).length;
+
+  // 1. Devanagari present -> Hindi (naturally allows embedded English legal acronyms like FIR, BNS, IPC, PDF)
+  if (devChars > 0) {
+    if (latChars === 0) return 'hi';
+    if (devChars >= 3 && devChars >= latChars * 0.3) return 'hi';
+    if (devChars >= 2 && latChars >= 4) return 'mixed';
+    return 'hi';
+  }
+
+  // 2. Romanized Hindi / Spoken Hindi transcribed in Latin script (e.g. "Kya tum mujhe apne baare mein bata sakte ho")
+  const words = text.toLowerCase().match(/[a-z]+/g) ?? [];
+  if (words.length === 0) return 'en';
+
+  let markerCount = 0;
+  let strongCount = 0;
+  let englishCount = 0;
+  for (const w of words) {
+    if (HINGLISH_STRONG_MARKERS.has(w)) markerCount++;
+    if (HINGLISH_UNAMBIGUOUS.has(w)) strongCount++;
+    if (ENGLISH_GRAMMAR_WORDS.has(w)) englishCount++;
+  }
+
+  // If the sentence is clearly structured in English grammar (e.g. "What are the rules for talaq?"),
+  // keep it English unless Hindi markers clearly outnumber English function words.
+  if (englishCount >= 2 && markerCount <= englishCount) {
+    return 'en';
+  }
+
+  // Treat Romanized Hindi & Hinglish as Hindi ('hi') so the AI replies in crisp Devanagari Hindi
+  // and Sarvam AI TTS speaks with native hi-IN pronunciation instead of robotic English pronunciation!
+  if (
+    markerCount >= 3 ||
+    (markerCount >= 2 && strongCount >= 1) ||
+    (strongCount >= 1 && words.length <= 6 && englishCount === 0)
+  ) {
+    return 'hi';
+  }
+
+  return 'en';
+}
+
 export class RagChatDto {
   @IsString()
   @MinLength(1)
@@ -73,8 +156,8 @@ export class RagChatDto {
   message: string;
 
   @IsOptional()
-  @IsIn(['en', 'hi'])
-  language?: 'en' | 'hi';
+  @IsIn(['auto', 'en', 'hi', 'mixed'])
+  language?: 'auto' | 'en' | 'hi' | 'mixed';
 
   @IsOptional()
   @IsIn(['SIMPLE', 'STANDARD', 'DETAILED'])
@@ -659,7 +742,7 @@ export class RagService {
 
   private async optionalSarvamSynthesis(params: {
     question: string;
-    language: 'en' | 'hi';
+    language: ConversationLanguage;
     responseStyle: 'SIMPLE' | 'STANDARD' | 'DETAILED';
     excerpts: { fileName: string; page: number; chunkIndex: number; text: string }[];
   }): Promise<string | null> {
@@ -675,9 +758,9 @@ export class RagService {
           : 'Provide a clear step-by-step practical guide with numbered steps.';
 
     const langNote =
-      params.language === 'hi'
-        ? 'You MUST reply entirely in natural, clear Hindi (हिन्दी, Devanagari script). Even if the user asks in English or the uploaded document is in English, translate and explain the answer naturally in Hindi (keep exact section numbers, names, or IDs readable).'
-        : 'You MUST reply entirely in natural, clear English. Even if the user asks in Hindi or the uploaded document is in Hindi, explain clearly in English.';
+      params.language === 'hi' || params.language === 'mixed'
+        ? 'You MUST reply entirely in natural, conversational Hindi written in proper Devanagari script (हिन्दी देवनागरी). NEVER write Hindi in Roman/English letters (do NOT write "Main Inquire-X hoon" or Romanized Hinglish), because the response will also be spoken aloud by a Hindi TTS engine. Keep common modern legal terms natural and easy to pronounce in Hindi (e.g. प्रॉपर्टी, सिक्योरिटी डिपॉज़िट, रेंट एग्रीमेंट), and keep exact statute/section numbers, case numbers, document titles, and dates accurate without fabricating translations.'
+        : 'You MUST reply entirely in natural, clear English. Even if the uploaded document is in Hindi, explain clearly in English while keeping exact statute/section numbers, case numbers, document titles, and dates accurate without fabricating translations.';
 
     const hasExcerpts = params.excerpts.length > 0;
     const systemPrompt = hasExcerpts
@@ -744,8 +827,11 @@ export class RagService {
         let cleaned = content?.replace(/<think>[\s\S]*?<\/think>\s*/gi, '').trim() || '';
         if (!cleaned) return null;
 
-        // Guarantee Hindi output when Hindi was requested (if model ever slips into English)
-        if (params.language === 'hi' && !this.hasDevanagari(cleaned)) {
+        // Guarantee Devanagari Hindi output whenever Hindi/mixed was detected (never Roman transliteration)
+        if (
+          (params.language === 'hi' || params.language === 'mixed') &&
+          !this.hasDevanagari(cleaned)
+        ) {
           const translated = await this.sarvamMayuraTranslate(cleaned, 'hi');
           if (translated) cleaned = translated;
         }
@@ -763,7 +849,7 @@ export class RagService {
 
   private async optionalGeminiSynthesis(params: {
     question: string;
-    language: 'en' | 'hi';
+    language: ConversationLanguage;
     responseStyle: 'SIMPLE' | 'STANDARD' | 'DETAILED';
     excerpts: { fileName: string; page: number; chunkIndex: number; text: string }[];
   }): Promise<string | null> {
@@ -780,7 +866,9 @@ export class RagService {
     const langNote =
       params.language === 'hi'
         ? 'Respond in clear Hindi (हिन्दी), preserving exact English legal terms/names in parentheses where helpful.'
-        : 'Respond in clear English.';
+        : params.language === 'mixed'
+          ? 'Respond naturally in balanced Hindi-English (Hinglish) matching the user’s style.'
+          : 'Respond in clear English.';
 
     const contextBlock = params.excerpts
       .map(
@@ -828,8 +916,11 @@ export class RagService {
 
   async answerPrivateRag(ownerUserId: string, dto: RagChatDto) {
     const question = dto.message.trim();
-    const language: 'en' | 'hi' =
-      dto.language === 'hi' || this.hasDevanagari(question) ? 'hi' : 'en';
+    // Automatic per-message conversation language detection (completely independent of UI language!)
+    const language: ConversationLanguage =
+      dto.language && dto.language !== 'auto'
+        ? dto.language
+        : detectConversationLanguage(question);
     const responseStyle = dto.responseStyle || 'SIMPLE';
 
     // Strictly enforce ownerUserId AND per-chat documentIds isolation BEFORE any chunk loading
@@ -928,9 +1019,29 @@ export class RagService {
       };
     }
 
-    // BM25-style lexical retrieval strictly over ownerUserId's chunks
-    const queryTokens = tokenize(question);
-    const isSummaryQuery = SUMMARY_INTENT_RE.test(question);
+    // BM25-style lexical retrieval strictly over ownerUserId's chunks.
+    // When the query script differs from the uploaded document script (e.g. Hindi question on an
+    // English PDF, or English question on a Hindi PDF), translate ONLY the search query for BM25
+    // retrieval via Sarvam Mayura so exact pages/clauses are retrieved across languages!
+    const queryHasDevanagari = this.hasDevanagari(question);
+    const corpusHasDevanagari = chunks.some((c) => this.hasDevanagari(c.content));
+    const isRomanizedHindiQuery = !queryHasDevanagari && (language === 'hi' || language === 'mixed');
+    const isCrossLingualMismatch =
+      (queryHasDevanagari && !corpusHasDevanagari) ||
+      (!queryHasDevanagari && corpusHasDevanagari) ||
+      isRomanizedHindiQuery;
+
+    let retrievalQuery = question;
+    if (isCrossLingualMismatch) {
+      const targetDocLang: 'en' | 'hi' = corpusHasDevanagari ? 'hi' : 'en';
+      const translatedForSearch = await this.sarvamMayuraTranslate(question, targetDocLang);
+      if (translatedForSearch) {
+        retrievalQuery = `${question} ${translatedForSearch}`;
+      }
+    }
+
+    const queryTokens = tokenize(retrievalQuery);
+    const isSummaryQuery = SUMMARY_INTENT_RE.test(retrievalQuery);
 
     const df = new Map<string, number>();
     const chunkTokenLists = chunks.map((c) => {
@@ -945,7 +1056,7 @@ export class RagService {
       chunkTokenLists.reduce((sum, list) => sum + list.length, 0) / Math.max(1, N);
     const k1 = 1.5;
     const b = 0.75;
-    const qLower = question.toLowerCase();
+    const qLower = retrievalQuery.toLowerCase();
 
     const scored = chunks.map((chunk, idx) => {
       const toks = chunkTokenLists[idx];
@@ -994,15 +1105,6 @@ export class RagService {
     scored.sort((a, bItem) => bItem.score - a.score);
 
     let topHits = scored.filter((s) => s.score > 0.25).slice(0, 4);
-
-    // If the user explicitly asked for a summary/overview of their uploaded file(s), use lead chunks.
-    // Also handle cross-lingual queries (e.g. Hindi question against an English PDF) where BM25 token
-    // overlap is zero due to Devanagari vs Latin script mismatch — let Sarvam-105B read the excerpts!
-    const queryHasDevanagari = this.hasDevanagari(question);
-    const corpusHasDevanagari = chunks.some((c) => this.hasDevanagari(c.content));
-    const isCrossLingualMismatch =
-      (queryHasDevanagari && !corpusHasDevanagari) ||
-      (!queryHasDevanagari && corpusHasDevanagari);
 
     if (topHits.length === 0 && (isSummaryQuery || isCrossLingualMismatch)) {
       topHits = scored.slice(0, Math.min(6, scored.length));

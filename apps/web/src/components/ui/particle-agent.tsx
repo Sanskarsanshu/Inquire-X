@@ -431,14 +431,14 @@ void main() {
   // SPEAKING
   float spoken = step(0.0, uMouth.x);
   float babble = abs(sin(uTime * 7.0) * sin(uTime * 2.3 + 1.0)) * (0.6 + 0.4 * sin(uTime * 13.0));
-  float mouthHalf = mix(0.21, 0.085 * mix(1.0, uMouth.y, 0.35), spoken);
+  float mouthHalf = mix(0.21, 0.175 * mix(0.85, 1.15, clamp(uMouth.x, 0.0, 1.0)) * mix(1.0, uMouth.y, 0.25), spoken);
   float mouthX = aPos.x / mouthHalf;
   float lips = max(0.0, 1.0 - abs(mouthX));
   float waveform = (0.01 + 0.075 * babble * abs(sin(aPos.x * 46.0 + uTime * 9.0))) * lips;
-  float slit = (0.005 + 0.024 * max(uMouth.x, 0.0)) * max(0.0, 1.0 - mouthX * mouthX);
-  float wave = mix(waveform, slit, spoken);
+  float liveWave = (0.004 + 0.068 * max(uMouth.x, 0.0) * (0.62 + 0.38 * abs(sin(aPos.x * 40.0 + uTime * 11.0)))) * max(0.0, 1.0 - mouthX * mouthX);
+  float wave = mix(waveform, liveWave, spoken);
   float mouthY = abs(aPos.y - (CHIN + 0.3));
-  glow += uSpeak * step(mouthY, wave) * front * surface * mix(1.3, 0.6, spoken);
+  glow += uSpeak * step(mouthY, wave) * front * surface * mix(1.3, 0.35 + 1.05 * clamp(uMouth.x, 0.0, 1.0), spoken);
 
   // ERROR
   float slice = floor(aPos.y * 16.0);
@@ -1218,6 +1218,8 @@ export interface ParticleAgentProps {
   state?: ParticleAgentState;
   /** Loudness 0..1 for the "voice" state, e.g. from a microphone. */
   level?: number;
+  /** Live audio-driven mouth shape ref (open 0..1, wide) synced at 60fps in "speaking" state. */
+  mouthRef?: { readonly current: { open: number; wide: number } | null };
   /** Turn the head toward the cursor while idle. Default true. */
   followCursor?: boolean;
   /** Size and place it with this, e.g. "h-[600px] w-full" or "absolute inset-0". */
@@ -1227,6 +1229,7 @@ export interface ParticleAgentProps {
 export function ParticleAgent({
   state = "idle",
   level,
+  mouthRef,
   followCursor = true,
   className,
 }: ParticleAgentProps) {
@@ -1241,7 +1244,12 @@ export function ParticleAgent({
     const el = canvas.current;
     const home = slot.current;
     if (!el || !home) return;
-    const figure = createFigure(el, { reduced, pointer, level: loudness });
+    const figure = createFigure(el, {
+      reduced,
+      pointer,
+      level: loudness,
+      mouth: mouthRef,
+    });
     if (!figure) return;
     engine.current = figure;
 
