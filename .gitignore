@@ -1,0 +1,35 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Next.js / Build outputs
+.next/
+out/
+dist/
+build/
+*.tsbuildinfo
+
+# Environment & Secrets
+.env
+.env.local
+.env.*.local
+
+# Python / AI artifacts
+__pycache__/
+*.pyc
+.venv/
+venv/
+indexes/
+models/
+
+# Private uploads & runtime data
+uploads/
+storage/
+.private_vault/
+.chat_attachments/
+tmp/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db

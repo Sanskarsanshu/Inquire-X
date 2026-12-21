@@ -1,0 +1,28 @@
+{
+  "name": "inquire-x",
+  "version": "0.1.0",
+  "private": true,
+  "packageManager": "pnpm@10.28.0",
+  "scripts": {
+    "dev:web": "pnpm --filter @inquire-x/web dev",
+    "dev:api": "pnpm --filter @inquire-x/api dev",
+    "build:web": "pnpm --filter @inquire-x/web build",
+    "build:api": "pnpm --filter @inquire-x/api build",
+    "lint:web": "pnpm --filter @inquire-x/web lint",
+    "typecheck:web": "pnpm --filter @inquire-x/web typecheck",
+    "typecheck:api": "pnpm --filter @inquire-x/api typecheck"
+  },
+  "engines": {
+    "node": ">=20.0.0",
+    "pnpm": ">=10.0.0"
+  },
+  "pnpm": {
+    "onlyBuiltDependencies": [
+      "@prisma/client",
+      "@prisma/engines",
+      "argon2",
+      "esbuild",
+      "prisma"
+    ]
+  }
+}

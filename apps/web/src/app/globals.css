@@ -1,0 +1,341 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  --font-inter: 'Inter', system-ui, -apple-system, sans-serif;
+  --font-devanagari: 'Noto Sans Devanagari', sans-serif;
+  --background: 60 14% 96.5%;
+  --foreground: 0 0% 6.7%;
+  --card: 0 0% 100%;
+  --card-foreground: 0 0% 6.7%;
+  --muted: 60 9% 92%;
+  --muted-foreground: 0 0% 45%;
+  --primary: 0 0% 6.7%;
+  --primary-foreground: 0 0% 100%;
+  --secondary: 60 8% 91%;
+  --secondary-foreground: 0 0% 10%;
+  --accent: 60 8% 91%;
+  --accent-foreground: 0 0% 10%;
+  --destructive: 0 72% 48%;
+  --destructive-foreground: 0 0% 100%;
+  --border: 60 7% 86%;
+  --input: 60 7% 84%;
+  --ring: 214 50% 38%;
+
+  --bg: #f7f7f5;
+  --ink: #111111;
+  --mute: #9a9a9a;
+  --sub: #7b7b7b;
+  --navy: #101c2c;
+  --navy-surface: #17263a;
+  --royal: #315b91;
+  --gold: #c7a66a;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  min-height: 100%;
+  background-color: var(--bg);
+  color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Exact Dot-Matrix Hands Hero Styles */
+.hero-section {
+  position: relative;
+  height: 100vh;
+  min-height: 660px;
+  overflow: hidden;
+  background-color: var(--bg);
+  contain: layout style paint;
+}
+
+.hero-canvas {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+  transform: translateZ(0);
+}
+
+.hero-nav {
+  position: relative;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: clamp(18px, 2.6vw, 40px);
+  padding-top: 36px;
+  padding-left: 20px;
+  padding-right: 20px;
+  font-size: 13.5px;
+}
+
+.hero-brand {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin-right: 10px;
+  font-weight: 600;
+  font-size: 15px;
+  letter-spacing: -0.01em;
+  color: var(--ink);
+  text-decoration: none;
+}
+
+.hero-nav-links {
+  display: flex;
+  align-items: center;
+  gap: clamp(18px, 2.6vw, 40px);
+}
+
+.hero-nav-link {
+  color: #3a3a3a;
+  text-decoration: none;
+  font-weight: 400;
+  transition: color 0.2s ease;
+}
+
+.hero-nav-link:hover,
+.hero-nav-link:focus-visible {
+  color: #000000;
+}
+
+.hero-nav-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  margin-left: 10px;
+}
+
+.hero-lang-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 6px;
+  border: none;
+  background: transparent;
+  color: #3a3a3a;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: color 0.2s ease;
+}
+
+.hero-lang-btn:hover,
+.hero-lang-btn:focus-visible {
+  color: #000000;
+}
+
+.hero-signin-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background-color: var(--ink);
+  color: #ffffff;
+  padding: 10px 21px;
+  border-radius: 999px;
+  font-weight: 500;
+  font-size: 13.5px;
+  text-decoration: none;
+  transition: transform 0.25s ease, background-color 0.2s ease;
+}
+
+.hero-signin-pill:hover,
+.hero-signin-pill:focus-visible {
+  transform: translateY(-1px);
+  background-color: #000000;
+}
+
+.hero-copy {
+  position: absolute;
+  z-index: 3;
+  left: 50%;
+  top: 24.5%;
+  transform: translateX(-50%);
+  text-align: center;
+  width: min(92vw, 720px);
+}
+
+.hero-headline {
+  font-weight: 500;
+  letter-spacing: -0.035em;
+  line-height: 1.04;
+  font-size: clamp(38px, 3.75vw, 68px);
+  color: var(--ink);
+}
+
+.hero-headline-hi {
+  letter-spacing: -0.01em;
+  line-height: 1.18;
+  font-size: clamp(32px, 3.2vw, 56px);
+}
+
+.hero-headline-muted {
+  display: block;
+  color: var(--mute);
+}
+
+.hero-subline {
+  margin-top: 20px;
+  margin-left: auto;
+  margin-right: auto;
+  max-width: 370px;
+  color: var(--sub);
+  font-size: clamp(13px, 1.02vw, 15.5px);
+  line-height: 1.45;
+}
+
+/* Primary CTA with Rainbow Underglow */
+.hero-cta-wrap {
+  display: inline-block;
+  position: relative;
+  margin-top: clamp(34px, 3.6vw, 52px);
+}
+
+.hero-cta-wrap::before {
+  content: '';
+  position: absolute;
+  left: 10%;
+  right: 10%;
+  bottom: -6px;
+  height: 16px;
+  border-radius: 50%;
+  background: linear-gradient(
+    90deg,
+    #ffcf5a,
+    #7dffa8,
+    #5ad7ff,
+    #9b7bff,
+    #ff6fd8,
+    #ffb36b
+  );
+  filter: blur(9px);
+  opacity: 0.85;
+  z-index: 0;
+  transition: opacity 0.3s ease, filter 0.3s ease, bottom 0.3s ease;
+  pointer-events: none;
+}
+
+.hero-cta-wrap:hover::before,
+.hero-cta-wrap:focus-within::before {
+  opacity: 1;
+  filter: blur(12px);
+  bottom: -9px;
+}
+
+.hero-cta-pill {
+  position: relative;
+  z-index: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  background-color: var(--ink);
+  color: #ffffff;
+  font-size: 13.5px;
+  font-weight: 500;
+  padding: 11px 22px;
+  border-radius: 999px;
+  text-decoration: none;
+  transition: transform 0.3s ease, background-color 0.2s ease;
+}
+
+.hero-cta-wrap:hover .hero-cta-pill,
+.hero-cta-wrap:focus-within .hero-cta-pill {
+  transform: translateY(-1px);
+  background-color: #000000;
+}
+
+/* Bottom Monochrome Pillar Strip */
+.hero-logos {
+  position: absolute;
+  z-index: 3;
+  bottom: clamp(28px, 6vh, 64px);
+  left: 0;
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: clamp(24px, 4.2vw, 60px);
+  padding: 0 16px;
+}
+
+.hero-logo-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  color: #8d8d8d;
+  font-size: clamp(13.5px, 1.12vw, 16px);
+  font-weight: 500;
+  letter-spacing: -0.01em;
+  user-select: none;
+}
+
+.hero-logo-item svg {
+  width: 17px;
+  height: 17px;
+  flex-shrink: 0;
+}
+
+/* Accessible focus outlines */
+a:focus-visible,
+button:focus-visible {
+  outline: 2px solid #315b91;
+  outline-offset: 2px;
+}
+
+/* Responsive <= 760px */
+@media (max-width: 760px) {
+  .hero-nav {
+    justify-content: space-between;
+    padding: 22px 18px 0;
+    gap: 12px;
+  }
+
+  .hero-brand {
+    margin-right: 0;
+  }
+
+  .hero-nav-links {
+    display: none;
+  }
+
+  .hero-nav-actions {
+    margin-left: 0;
+  }
+
+  .hero-copy {
+    top: 20%;
+  }
+
+  .hero-logos {
+    gap: 14px 24px;
+  }
+
+  .hero-logo-item {
+    font-size: 13px;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html,
+  body {
+    scroll-behavior: auto;
+  }
+
+  .hero-cta-wrap::before,
+  .hero-cta-pill,
+  .hero-signin-pill {
+    transition: none;
+  }
+}

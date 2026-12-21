@@ -1,0 +1,482 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider  = "postgresql"
+  url       = env("DATABASE_URL")
+  directUrl = env("DATABASE_URL_UNPOOLED")
+}
+
+enum AccountStatus {
+  PENDING_VERIFICATION
+  ACTIVE
+  SUSPENDED
+  DEACTIVATED
+  DELETION_PENDING
+}
+
+enum AdvocateProfileStatus {
+  DRAFT
+  PENDING_REVIEW
+  ACTIVE
+  HIDDEN
+  SUSPENDED
+}
+
+enum AdvocateVerificationStatus {
+  NOT_SUBMITTED
+  SUBMITTED
+  UNDER_REVIEW
+  ADDITIONAL_INFORMATION_REQUIRED
+  AUTHORITY_CHECK_PENDING
+  VERIFIED_FOR_PLATFORM_PROFILE
+  REJECTED
+  SUSPENDED
+  REVERIFICATION_REQUIRED
+}
+
+enum AuditOutcome {
+  SUCCESS
+  DENIED
+  FAILURE
+}
+
+enum ConsentStatus {
+  GRANTED
+  WITHDRAWN
+  EXPIRED
+}
+
+enum ConversationStatus {
+  ACTIVE
+  COMPLETED
+  ARCHIVED
+}
+
+enum MatterStatus {
+  DRAFT
+  OPEN
+  IN_CONSULTATION
+  ON_HOLD
+  CLOSED
+}
+
+enum CallType {
+  AUDIO
+  VIDEO
+}
+
+enum CallStatus {
+  RINGING
+  ACTIVE
+  COMPLETED
+  DECLINED
+  MISSED
+  CANCELLED
+}
+
+model User {
+  id                 String        @id @default(uuid()) @db.Uuid
+  email              String        @unique @db.VarChar(255)
+  phoneE164          String?       @unique @map("phone_e164") @db.VarChar(20)
+  passwordHash       String?       @map("password_hash")
+  displayName        String        @map("display_name") @db.VarChar(160)
+  preferredLanguage  String        @default("en") @map("preferred_language") @db.VarChar(10)
+  accountStatus      AccountStatus @default(ACTIVE) @map("account_status")
+  emailVerifiedAt    DateTime?     @map("email_verified_at") @db.Timestamptz
+  phoneVerifiedAt    DateTime?     @map("phone_verified_at") @db.Timestamptz
+  mfaEnabled         Boolean       @default(false) @map("mfa_enabled")
+  mfaSecretEncrypted String?       @map("mfa_secret_encrypted")
+  lastLoginAt        DateTime?     @map("last_login_at") @db.Timestamptz
+  createdAt          DateTime      @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime      @updatedAt @map("updated_at") @db.Timestamptz
+  deletedAt          DateTime?     @map("deleted_at") @db.Timestamptz
+
+  profile                 UserProfile?
+  advocateProfile         AdvocateProfile?
+  roleAssignments         UserRoleAssignment[]
+  authIdentities          AuthIdentity[]
+  sessions                UserSession[]
+  emailVerificationTokens EmailVerificationToken[]
+  passwordResetTokens     PasswordResetToken[]
+  consentRecords          ConsentRecord[]
+  auditLogs               AuditLog[]
+  clientMatters           LegalMatter[]
+  clientConversations     Conversation[]           @relation("ClientConversations")
+  advocateConversations   Conversation[]           @relation("AdvocateConversations")
+  sentMessages            ConversationMessage[]
+  initiatedCalls          CallSession[]            @relation("CallCaller")
+  receivedCalls           CallSession[]            @relation("CallCallee")
+  privateDocuments        UserDocument[]
+
+  @@index([accountStatus, createdAt])
+  @@map("users")
+}
+
+model Role {
+  id          String   @id @default(uuid()) @db.Uuid
+  code        String   @unique @db.VarChar(40)
+  name        String   @db.VarChar(80)
+  description String?
+  isSystem    Boolean  @default(true) @map("is_system")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  assignments     UserRoleAssignment[]
+  rolePermissions RolePermission[]
+
+  @@map("roles")
+}
+
+model UserRoleAssignment {
+  id               String    @id @default(uuid()) @db.Uuid
+  userId           String    @map("user_id") @db.Uuid
+  roleId           String    @map("role_id") @db.Uuid
+  assignedByUserId String?   @map("assigned_by_user_id") @db.Uuid
+  assignedAt       DateTime  @default(now()) @map("assigned_at") @db.Timestamptz
+  revokedAt        DateTime? @map("revoked_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Restrict)
+  role Role @relation(fields: [roleId], references: [id], onDelete: Restrict)
+
+  @@unique([userId, roleId])
+  @@index([userId, revokedAt])
+  @@map("user_role_assignments")
+}
+
+model Permission {
+  id          String   @id @default(uuid()) @db.Uuid
+  code        String   @unique @db.VarChar(100)
+  description String
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  rolePermissions RolePermission[]
+
+  @@map("permissions")
+}
+
+model RolePermission {
+  roleId       String   @map("role_id") @db.Uuid
+  permissionId String   @map("permission_id") @db.Uuid
+  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+
+  @@id([roleId, permissionId])
+  @@map("role_permissions")
+}
+
+model UserProfile {
+  userId      String   @id @map("user_id") @db.Uuid
+  city        String?  @db.VarChar(100)
+  stateCode   String?  @map("state_code") @db.VarChar(40)
+  countryCode String   @default("IN") @map("country_code") @db.Char(2)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@map("user_profiles")
+}
+
+model AuthIdentity {
+  id                    String    @id @default(uuid()) @db.Uuid
+  userId                String    @map("user_id") @db.Uuid
+  provider              String    @db.VarChar(40)
+  providerSubject       String    @map("provider_subject") @db.VarChar(255)
+  providerEmail         String?   @map("provider_email") @db.VarChar(255)
+  providerEmailVerified Boolean?  @map("provider_email_verified")
+  createdAt             DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  lastUsedAt            DateTime? @map("last_used_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([provider, providerSubject])
+  @@index([userId])
+  @@map("auth_identities")
+}
+
+model UserSession {
+  id               String    @id @default(uuid()) @db.Uuid
+  userId           String    @map("user_id") @db.Uuid
+  sessionTokenHash String    @unique @map("session_token_hash")
+  ipHash           String?   @map("ip_hash")
+  userAgentSummary String?   @map("user_agent_summary") @db.VarChar(255)
+  expiresAt        DateTime  @map("expires_at") @db.Timestamptz
+  revokedAt        DateTime? @map("revoked_at") @db.Timestamptz
+  createdAt        DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  lastSeenAt       DateTime? @map("last_seen_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+  @@index([expiresAt])
+  @@map("user_sessions")
+}
+
+model EmailVerificationToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz
+  usedAt    DateTime? @map("used_at") @db.Timestamptz
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+  @@map("email_verification_tokens")
+}
+
+model PasswordResetToken {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  tokenHash String    @unique @map("token_hash")
+  expiresAt DateTime  @map("expires_at") @db.Timestamptz
+  usedAt    DateTime? @map("used_at") @db.Timestamptz
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, expiresAt])
+  @@map("password_reset_tokens")
+}
+
+model ConsentRecord {
+  id            String        @id @default(uuid()) @db.Uuid
+  userId        String        @map("user_id") @db.Uuid
+  consentType   String        @map("consent_type") @db.VarChar(80)
+  policyVersion String        @map("policy_version") @db.VarChar(80)
+  status        ConsentStatus @default(GRANTED)
+  grantedAt     DateTime      @default(now()) @map("granted_at") @db.Timestamptz
+  withdrawnAt   DateTime?     @map("withdrawn_at") @db.Timestamptz
+  captureMethod String        @map("capture_method") @db.VarChar(40)
+  ipHash        String?       @map("ip_hash")
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, consentType])
+  @@map("consent_records")
+}
+
+model AdvocateProfile {
+  id                 String                     @id @default(uuid()) @db.Uuid
+  userId             String                     @unique @map("user_id") @db.Uuid
+  publicDisplayName  String                     @map("public_display_name") @db.VarChar(160)
+  professionalBio    String?                    @map("professional_bio")
+  yearsOfExperience  Int?                       @map("years_of_experience") @db.SmallInt
+  primaryLanguage    String?                    @map("primary_language") @db.VarChar(10)
+  languages          String[]                   @default([])
+  practiceAreas      String[]                   @default([]) @map("practice_areas")
+  courtsOfPractice   String[]                   @default([]) @map("courts_of_practice")
+  officeCity         String?                    @map("office_city") @db.VarChar(100)
+  officeStateCode    String?                    @map("office_state_code") @db.VarChar(40)
+  availabilityStatus String                     @default("AVAILABLE") @map("availability_status") @db.VarChar(30)
+  isDemoProfile      Boolean                    @default(false) @map("is_demo_profile")
+  profileStatus      AdvocateProfileStatus      @default(DRAFT) @map("profile_status")
+  verificationStatus AdvocateVerificationStatus @default(NOT_SUBMITTED) @map("verification_status")
+  verifiedAt         DateTime?                  @map("verified_at") @db.Timestamptz
+  createdAt          DateTime                   @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt          DateTime                   @updatedAt @map("updated_at") @db.Timestamptz
+
+  user                     User                              @relation(fields: [userId], references: [id], onDelete: Restrict)
+  verificationApplications AdvocateVerificationApplication[]
+  matters                  LegalMatter[]
+  conversations            Conversation[]
+
+  @@index([verificationStatus, profileStatus])
+  @@map("advocate_profiles")
+}
+
+model AdvocateVerificationApplication {
+  id                     String                     @id @default(uuid()) @db.Uuid
+  advocateProfileId      String                     @map("advocate_profile_id") @db.Uuid
+  stateBarCouncil        String                     @map("state_bar_council") @db.VarChar(160)
+  enrollmentNumberCipher String                     @map("enrollment_number_cipher")
+  enrollmentDisplayMask  String                     @map("enrollment_display_mask") @db.VarChar(60)
+  enrollmentYear         Int?                       @map("enrollment_year") @db.SmallInt
+  status                 AdvocateVerificationStatus @default(SUBMITTED)
+  decisionReason         String?                    @map("decision_reason")
+  reviewedByUserId       String?                    @map("reviewed_by_user_id") @db.Uuid
+  reviewedAt             DateTime?                  @map("reviewed_at") @db.Timestamptz
+  createdAt              DateTime                   @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt              DateTime                   @updatedAt @map("updated_at") @db.Timestamptz
+
+  advocateProfile AdvocateProfile @relation(fields: [advocateProfileId], references: [id], onDelete: Cascade)
+
+  @@index([status, createdAt])
+  @@map("advocate_verification_applications")
+}
+
+model LegalMatter {
+  id                String       @id @default(uuid()) @db.Uuid
+  referenceCode     String       @unique @map("reference_code") @db.VarChar(40)
+  clientUserId      String       @map("client_user_id") @db.Uuid
+  advocateProfileId String?      @map("advocate_profile_id") @db.Uuid
+  title             String       @db.VarChar(200)
+  category          String       @db.VarChar(80)
+  description       String?
+  status            MatterStatus @default(OPEN)
+  createdAt         DateTime     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime     @updatedAt @map("updated_at") @db.Timestamptz
+
+  clientUser      User             @relation(fields: [clientUserId], references: [id], onDelete: Cascade)
+  advocateProfile AdvocateProfile? @relation(fields: [advocateProfileId], references: [id], onDelete: SetNull)
+  conversations   Conversation[]
+
+  @@index([clientUserId, status])
+  @@map("legal_matters")
+}
+
+model Conversation {
+  id                  String             @id @default(uuid()) @db.Uuid
+  matterId            String             @map("matter_id") @db.Uuid
+  clientUserId        String             @map("client_user_id") @db.Uuid
+  advocateUserId      String             @map("advocate_user_id") @db.Uuid
+  advocateProfileId   String             @map("advocate_profile_id") @db.Uuid
+  status              ConversationStatus @default(ACTIVE)
+  lastMessagePreview  String?            @map("last_message_preview") @db.VarChar(280)
+  lastMessageAt       DateTime?          @map("last_message_at") @db.Timestamptz
+  clientUnreadCount   Int                @default(0) @map("client_unread_count")
+  advocateUnreadCount Int                @default(0) @map("advocate_unread_count")
+  createdAt           DateTime           @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt           DateTime           @updatedAt @map("updated_at") @db.Timestamptz
+
+  matter          LegalMatter           @relation(fields: [matterId], references: [id], onDelete: Cascade)
+  clientUser      User                  @relation("ClientConversations", fields: [clientUserId], references: [id], onDelete: Cascade)
+  advocateUser    User                  @relation("AdvocateConversations", fields: [advocateUserId], references: [id], onDelete: Cascade)
+  advocateProfile AdvocateProfile       @relation(fields: [advocateProfileId], references: [id], onDelete: Cascade)
+  messages        ConversationMessage[]
+  calls           CallSession[]
+
+  @@unique([clientUserId, advocateProfileId, matterId])
+  @@index([clientUserId, status, lastMessageAt])
+  @@index([advocateUserId, status, lastMessageAt])
+  @@map("conversations")
+}
+
+model ConversationMessage {
+  id                 String    @id @default(uuid()) @db.Uuid
+  conversationId     String    @map("conversation_id") @db.Uuid
+  senderUserId       String    @map("sender_user_id") @db.Uuid
+  senderRole         String    @map("sender_role") @db.VarChar(20)
+  body               String
+  attachmentPath     String?   @map("attachment_path") @db.VarChar(500)
+  attachmentName     String?   @map("attachment_name") @db.VarChar(255)
+  attachmentMime     String?   @map("attachment_mime") @db.VarChar(120)
+  attachmentSize     Int?      @map("attachment_size")
+  attachmentKind     String?   @map("attachment_kind") @db.VarChar(20)
+  attachmentDuration Int?      @map("attachment_duration")
+  readAt             DateTime? @map("read_at") @db.Timestamptz
+  createdAt          DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  sender       User         @relation(fields: [senderUserId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@map("conversation_messages")
+}
+
+model CallSession {
+  id              String     @id @default(uuid()) @db.Uuid
+  conversationId  String     @map("conversation_id") @db.Uuid
+  matterId        String     @map("matter_id") @db.Uuid
+  callerUserId    String     @map("caller_user_id") @db.Uuid
+  calleeUserId    String     @map("callee_user_id") @db.Uuid
+  callType        CallType   @map("call_type")
+  status          CallStatus @default(RINGING)
+  transport       String     @default("WEBRTC") @db.VarChar(20)
+  startedAt       DateTime?  @map("started_at") @db.Timestamptz
+  endedAt         DateTime?  @map("ended_at") @db.Timestamptz
+  durationSeconds Int?       @map("duration_seconds")
+  createdAt       DateTime   @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime   @updatedAt @map("updated_at") @db.Timestamptz
+
+  conversation Conversation @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+  caller       User         @relation("CallCaller", fields: [callerUserId], references: [id], onDelete: Cascade)
+  callee       User         @relation("CallCallee", fields: [calleeUserId], references: [id], onDelete: Cascade)
+
+  @@index([conversationId, createdAt])
+  @@index([callerUserId, status])
+  @@index([calleeUserId, status])
+  @@map("call_sessions")
+}
+
+enum DocumentIndexStatus {
+  INDEXED
+  OCR_EMPTY
+  FAILED
+}
+
+model UserDocument {
+  id                 String              @id @default(uuid()) @db.Uuid
+  ownerUserId        String              @map("owner_user_id") @db.Uuid
+  fileName           String              @map("file_name") @db.VarChar(255)
+  mimeType           String              @map("mime_type") @db.VarChar(120)
+  sizeBytes          Int                 @map("size_bytes")
+  sha256             String              @db.VarChar(64)
+  storagePath        String              @map("storage_path") @db.VarChar(500)
+  extractionMethod   String              @map("extraction_method") @db.VarChar(40)
+  extractedCharCount Int                 @default(0) @map("extracted_char_count")
+  pageCount          Int                 @default(1) @map("page_count")
+  chunkCount         Int                 @default(0) @map("chunk_count")
+  status             DocumentIndexStatus @default(INDEXED)
+  createdAt          DateTime            @default(now()) @map("created_at") @db.Timestamptz
+
+  owner  User                @relation(fields: [ownerUserId], references: [id], onDelete: Cascade)
+  chunks UserDocumentChunk[]
+
+  @@index([ownerUserId, createdAt])
+  @@map("user_documents")
+}
+
+model UserDocumentChunk {
+  id          String   @id @default(uuid()) @db.Uuid
+  documentId  String   @map("document_id") @db.Uuid
+  ownerUserId String   @map("owner_user_id") @db.Uuid
+  chunkIndex  Int      @map("chunk_index")
+  pageNumber  Int      @default(1) @map("page_number")
+  content     String
+  tokenCount  Int      @default(0) @map("token_count")
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  document UserDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([ownerUserId, documentId])
+  @@map("user_document_chunks")
+}
+
+model AuditLog {
+  id                String       @id @default(uuid()) @db.Uuid
+  actorUserId       String?      @map("actor_user_id") @db.Uuid
+  actorRoleSnapshot String       @map("actor_role_snapshot") @db.VarChar(40)
+  action            String       @db.VarChar(120)
+  resourceType      String       @map("resource_type") @db.VarChar(80)
+  resourceId        String?      @map("resource_id") @db.VarChar(120)
+  outcome           AuditOutcome
+  reasonCode        String?      @map("reason_code") @db.VarChar(100)
+  requestId         String?      @map("request_id") @db.VarChar(120)
+  ipHash            String?      @map("ip_hash")
+  userAgentSummary  String?      @map("user_agent_summary") @db.VarChar(255)
+  metadataRedacted  Json?        @map("metadata_redacted")
+  createdAt         DateTime     @default(now()) @map("created_at") @db.Timestamptz
+
+  actor User? @relation(fields: [actorUserId], references: [id], onDelete: Restrict)
+
+  @@index([actorUserId, createdAt])
+  @@index([resourceType, resourceId, createdAt])
+  @@map("audit_logs")
+}
+
+model FeatureFlag {
+  id          String   @id @default(uuid()) @db.Uuid
+  key         String   @unique @db.VarChar(120)
+  description String
+  enabled     Boolean  @default(false)
+  environment String   @default("development") @db.VarChar(30)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz
+
+  @@map("feature_flags")
+}
