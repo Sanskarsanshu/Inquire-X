@@ -1,54 +1,68 @@
-# Render Blueprint for Inquire-X Production Legal RAG Platform
-# Frontend (apps/web) is deployed separately on Vercel and points NEXT_PUBLIC_API_URL to inquire-x-api.
+# Render Blueprint for Inquire-X — Zero-Cost ($0/month, No Credit Card) Architecture
+#
+# Stack:
+#   - Frontend:        Cloudflare Workers Free (deployed separately via apps/web)
+#   - Backend API:     Render Free Web Service (512 MB RAM, 0.1 CPU, 750 hrs/mo, 15m spin-down)
+#   - Database:        Existing Neon Free PostgreSQL + pgvector
+#   - Embeddings:      Cloudflare Workers AI (@cf/baai/bge-m3, 1024-dim, 10k neurons/day free)
+#   - Private Storage: Supabase Storage Free (S3-compatible API, private bucket, 1 GB free)
+#   - Background Jobs: Existing Neon PostgreSQL DB_WORKER (KB_WORKER_CONCURRENCY=1)
+#   - LLM / Voice:     Existing Sarvam AI integration (uses finite prepaid/free credits)
+#   - Email:           Resend Free (3,000/mo, 100/day)
+#
+# Restrictions intentionally respected for Render Free:
+#   - No `pserv` (private services), no `redis`, no `disk`, and no `preDeployCommand` (all paid-only).
+#   - Idempotent Prisma + pgvector migrations run in `buildCommand` before switching traffic.
+#   - `CLAMAV_HOST` is intentionally unset -> uploads honestly record `UNAVAILABLE_HEURISTIC_ONLY`.
 
 services:
   - type: web
     name: inquire-x-api
     runtime: node
-    plan: starter
+    plan: free
     rootDir: .
-    buildCommand: pnpm install --frozen-lockfile --prod=false && pnpm --filter @inquire-x/api run prisma:generate && pnpm --filter @inquire-x/api build
-    preDeployCommand: pnpm --filter @inquire-x/api run db:migrate:deploy
+    buildCommand: pnpm install --frozen-lockfile --prod=false && pnpm --filter @inquire-x/api run prisma:generate && pnpm --filter @inquire-x/api build && pnpm --filter @inquire-x/api run db:migrate:deploy
     startCommand: pnpm --filter @inquire-x/api start
     healthCheckPath: /health/ready
     envVars:
+      - key: NODE_VERSION
+        value: "22.14.0"
       - key: NODE_ENV
         value: production
+      # Cap V8 heap to keep Node.js safely below Render Free's 512 MB cgroup limit
+      - key: NODE_OPTIONS
+        value: "--max-old-space-size=384"
       - key: TRUST_PROXY
         value: "1"
       - key: API_PORT
-        value: 4000
-      # Cross-site Vercel (*.vercel.app) <-> Render (*.onrender.com) requires SameSite=None; Secure.
-      # If hosting both on subdomains of one domain (e.g. app.inquire-x.in & api.inquire-x.in), you may set COOKIE_SAME_SITE=lax and COOKIE_DOMAIN=.inquire-x.in.
+        value: "4000"
+      # Same-origin Cloudflare Worker proxy mode (/api/* + /socket.io/* -> Render) uses SameSite=Lax; Secure.
+      # Only switch to COOKIE_SAME_SITE=none if calling Render cross-site directly without the Worker proxy.
       - key: COOKIE_SAME_SITE
-        value: none
+        value: lax
+      # Use Neon's pooled connection string (`-pooler`) with `?schema=inquire_x&connection_limit=5` on Render Free
       - key: DATABASE_URL
         sync: false
-      - key: REDIS_URL
-        fromService:
-          type: redis
-          name: inquire-x-redis
-          property: connectionString
+      # Embeddings: Cloudflare Workers AI @cf/baai/bge-m3 (1024-dim, L2-normalized, 10k neurons/day free)
       - key: EMBEDDING_PROVIDER
-        value: bge-m3
+        value: cloudflare-workers-ai
       - key: EMBEDDING_MODEL
-        value: BAAI/bge-m3
+        value: "@cf/baai/bge-m3"
       - key: EMBEDDING_DIMENSION
-        value: 1024
-      # BgeEmbeddingClientService automatically normalizes Render's `host:port` value to `http://host:port`.
-      - key: EMBEDDING_SERVICE_URL
-        fromService:
-          type: pserv
-          name: inquire-x-embedding-service
-          property: hostport
-      - key: EMBEDDING_SERVICE_API_KEY
-        generateValue: true
-      # Keep RERANKER_ENABLED=false on 4 GB CPU plan (BAAI/bge-m3 alone uses ~2.1 GB RAM).
-      # Upgrade embedding service to 8 GB RAM (`pro plus`) or GPU before enabling BAAI/bge-reranker-v2-m3.
+        value: "1024"
+      - key: EMBEDDING_BATCH_SIZE
+        value: "16"
+      - key: EMBEDDING_TIMEOUT_MS
+        value: "25000"
+      - key: EMBEDDING_MAX_RETRIES
+        value: "2"
+      - key: CLOUDFLARE_ACCOUNT_ID
+        sync: false
+      - key: CLOUDFLARE_API_TOKEN
+        sync: false
+      # Reranker disabled on zero-cost tier (hybrid dense + PostgreSQL FTS + RRF active)
       - key: RERANKER_ENABLED
         value: "false"
-      - key: RERANKER_MODEL
-        value: BAAI/bge-reranker-v2-m3
       - key: RAG_DENSE_TOP_K
         value: "30"
       - key: RAG_KEYWORD_TOP_K
@@ -59,33 +73,49 @@ services:
         value: "6"
       - key: RAG_RRF_K
         value: "60"
+      # Knowledge Base, Private Upload & Memory Safeguards tuned for Render Free 512 MB RAM
       - key: KB_MAX_FILE_BYTES
+        value: "10485760"
+      - key: PRIVATE_DOC_MAX_FILE_BYTES
+        value: "10485760"
+      - key: CHAT_ATTACHMENT_MAX_BYTES
+        value: "10485760"
+      - key: MAX_CONCURRENT_UPLOADS
+        value: "2"
+      - key: MAX_INFLIGHT_UPLOAD_BYTES
         value: "20971520"
+      - key: UPLOAD_TIMEOUT_MS
+        value: "45000"
+      - key: PDF_MAX_PAGES
+        value: "80"
+      - key: TTS_CACHE_MAX_BYTES
+        value: "8388608"
       - key: KB_OCR_ENABLED
-        value: "true"
+        value: "false"
+      - key: PRIVATE_IMAGE_OCR_ENABLED
+        value: "false"
+      - key: KB_WORKER_CONCURRENCY
+        value: "1"
       - key: KB_CHUNK_TARGET_TOKENS
         value: "500"
       - key: KB_CHUNK_OVERLAP_TOKENS
         value: "75"
+      # Private Object Storage: Supabase Storage Free S3-compatible endpoint
+      # Endpoint format: https://<project-ref>.storage.supabase.co/storage/v1/s3
       - key: OBJECT_STORAGE_ENDPOINT
         sync: false
       - key: OBJECT_STORAGE_REGION
-        value: auto
+        sync: false
       - key: OBJECT_STORAGE_BUCKET
         sync: false
       - key: OBJECT_STORAGE_ACCESS_KEY
         sync: false
       - key: OBJECT_STORAGE_SECRET_KEY
         sync: false
+      # Leave empty for Supabase Storage (uses native backend encryption)
       - key: OBJECT_STORAGE_SSE
-        value: AES256
-      - key: CLAMAV_HOST
-        fromService:
-          type: pserv
-          name: inquire-x-clamav
-          property: host
-      - key: CLAMAV_PORT
-        value: "3310"
+        value: ""
+      # AI / Voice / Email
       - key: AI_CREDENTIALS_ENCRYPTION_KEY
         sync: false
       - key: SARVAM_API_KEY
@@ -98,6 +128,7 @@ services:
         sync: false
       - key: EMAIL_FROM
         sync: false
+      # Auth & OAuth
       - key: JWT_ACCESS_SECRET
         sync: false
       - key: JWT_ISSUER
@@ -116,61 +147,3 @@ services:
         sync: false
       - key: API_URL
         sync: false
-
-  # Private BGE-M3 Embedding & Extraction Service (never exposed publicly!)
-  # Measured local RAM for BAAI/bge-m3 alone: ~2.1 GB -> Render `pro` (4 GB RAM) is the honest minimum.
-  # Do NOT enable RERANKER_ENABLED=true on 4 GB CPU (reranker adds ~2.2 GB RAM); use 8 GB+ or GPU for reranking.
-  - type: pserv
-    name: inquire-x-embedding-service
-    runtime: docker
-    plan: pro
-    dockerfilePath: ./services/embedding-service/Dockerfile
-    dockerContext: ./services/embedding-service
-    disk:
-      name: hf-model-cache
-      mountPath: /var/cache/huggingface
-      sizeGB: 10
-    envVars:
-      - key: PORT
-        value: "8001"
-      - key: ENVIRONMENT
-        value: production
-      - key: REQUIRE_AUTH
-        value: "true"
-      - key: EMBEDDING_MODEL
-        value: BAAI/bge-m3
-      - key: EMBEDDING_DIMENSION
-        value: "1024"
-      - key: EMBEDDING_DEVICE
-        value: cpu
-      - key: EMBEDDING_BATCH_SIZE
-        value: "16"
-      - key: MAX_CONCURRENT_INFERENCES
-        value: "2"
-      - key: RERANKER_ENABLED
-        value: "false"
-      - key: RERANKER_MODEL
-        value: BAAI/bge-reranker-v2-m3
-      - key: RERANKER_LAZY_LOAD
-        value: "true"
-      - key: EMBEDDING_SERVICE_API_KEY
-        fromService:
-          type: web
-          name: inquire-x-api
-          envVarKey: EMBEDDING_SERVICE_API_KEY
-
-  - type: redis
-    name: inquire-x-redis
-    plan: starter
-    ipAllowList: []
-
-  # Private ClamAV Malware Scanner (TCP INSTREAM port 3310; requires >= 2 GB RAM for virus DB)
-  - type: pserv
-    name: inquire-x-clamav
-    runtime: image
-    plan: standard
-    image:
-      url: docker.io/clamav/clamav:stable
-    envVars:
-      - key: PORT
-        value: "3310"

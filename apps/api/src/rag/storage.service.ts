@@ -66,6 +66,9 @@ export class ObjectStorageService implements OnModuleInit {
         region,
         ...(endpoint ? { endpoint, forcePathStyle: true } : {}),
         credentials: { accessKeyId, secretAccessKey },
+        // Required for Cloudflare R2 & S3-compatible providers with AWS SDK v3 >= 3.729
+        requestChecksumCalculation: 'WHEN_REQUIRED',
+        responseChecksumValidation: 'WHEN_REQUIRED',
       });
       this.logger.log(`Private S3/R2 object storage configured (bucket=${bucket}, region=${region}).`);
     } else if (process.env.NODE_ENV === 'production' && !this.allowEphemeralLocalInProd()) {

@@ -1,5 +1,19 @@
-export const API_BASE_URL =
-  process.env.NEXT_PUBLIC_API_URL || 'http://localhost:4000/api/v1';
+function resolveApiBaseUrl(): string {
+  const configured = (process.env.NEXT_PUBLIC_API_URL || '').trim().replace(/\/+$/, '');
+  if (configured === 'same-origin') {
+    return '/api/v1';
+  }
+  if (configured) {
+    return /\/api\/v1$/i.test(configured) ? configured : `${configured}/api/v1`;
+  }
+  // In production without an explicit external API URL, default to same-origin Worker proxy (/api/v1)
+  if (process.env.NODE_ENV === 'production') {
+    return '/api/v1';
+  }
+  return 'http://localhost:4000/api/v1';
+}
+
+export const API_BASE_URL = resolveApiBaseUrl();
 
 export interface AuthUser {
   id: string;

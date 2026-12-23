@@ -27,8 +27,14 @@ export class IngestionQueueService implements OnModuleInit, OnModuleDestroy {
   private bullQueue: Queue<IngestionJobPayload> | null = null;
   private bullWorker: Worker<IngestionJobPayload> | null = null;
   private activeLocalJobs = new Set<string>();
+  private localPendingQueue: IngestionJobPayload[] = [];
+  private localRunningCount = 0;
   private recoveryTimer: NodeJS.Timeout | null = null;
   private shuttingDown = false;
+
+  private getWorkerConcurrency(): number {
+    return Math.max(1, Number(process.env.KB_WORKER_CONCURRENCY || 1));
+  }
 
   constructor(private readonly prisma: PrismaService) {}
 
@@ -44,19 +50,26 @@ export class IngestionQueueService implements OnModuleInit, OnModuleDestroy {
     const redisUrl = (process.env.REDIS_URL || '').trim();
     if (redisUrl) {
       let workerRedis: IORedis | null = null;
+      let initialConnected = false;
       try {
+        const useTls = redisUrl.toLowerCase().startsWith('rediss://');
         this.redisConn = new IORedis(redisUrl, {
           maxRetriesPerRequest: null,
           enableReadyCheck: false,
           lazyConnect: true,
           connectTimeout: 4000,
-          retryStrategy: (times) => (times <= 2 ? 400 : null),
+          ...(useTls ? { tls: {} } : {}),
+          retryStrategy: (times) => {
+            if (!initialConnected) return times <= 2 ? 400 : null;
+            return Math.min(times * 1000, 15_000);
+          },
         });
         this.redisConn.on('error', (err) => {
           this.logger.warn(`Redis connection error: ${err?.message || 'connection failed'}`);
         });
 
         await this.redisConn.connect();
+        initialConnected = true;
 
         workerRedis = this.redisConn.duplicate();
         workerRedis.on('error', (err) => {
@@ -192,13 +205,30 @@ export class IngestionQueueService implements OnModuleInit, OnModuleDestroy {
     if (this.activeLocalJobs.has(payload.jobId)) return;
     this.activeLocalJobs.add(payload.jobId);
 
-    const run = () => {
-      void this.executeTrackedJob(payload).finally(() => {
+    const enqueue = () => {
+      if (this.shuttingDown) {
         this.activeLocalJobs.delete(payload.jobId);
-      });
+        return;
+      }
+      this.localPendingQueue.push(payload);
+      this.drainLocalQueue();
     };
-    if (delayMs > 0) setTimeout(run, delayMs);
-    else setImmediate(run);
+    if (delayMs > 0) setTimeout(enqueue, delayMs);
+    else setImmediate(enqueue);
+  }
+
+  private drainLocalQueue(): void {
+    if (this.shuttingDown) return;
+    const maxConcurrency = this.getWorkerConcurrency();
+    while (this.localRunningCount < maxConcurrency && this.localPendingQueue.length > 0) {
+      const next = this.localPendingQueue.shift()!;
+      this.localRunningCount += 1;
+      void this.executeTrackedJob(next).finally(() => {
+        this.localRunningCount = Math.max(0, this.localRunningCount - 1);
+        this.activeLocalJobs.delete(next.jobId);
+        this.drainLocalQueue();
+      });
+    }
   }
 
   private async executeTrackedJob(payload: IngestionJobPayload): Promise<void> {
@@ -239,7 +269,9 @@ export class IngestionQueueService implements OnModuleInit, OnModuleDestroy {
           ? err.message.replace(/([A-Za-z]:\\|\/[\w.-]+\/)[^\s]+/g, '[path]').slice(0, 380)
           : 'Ingestion job failed.';
 
+      const isQuotaExhausted = /QUOTA_EXCEEDED|daily neuron|insufficient quota/i.test(safeMsg);
       const isTransient =
+        !isQuotaExhausted &&
         /timeout|ECONNREFUSED|ECONNRESET|503|502|429|network|abort/i.test(safeMsg);
       const canRetry = isTransient && nextAttempt < jobRow.maxAttempts;
 

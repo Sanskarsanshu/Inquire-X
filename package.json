@@ -22,7 +22,8 @@
       "@prisma/engines",
       "argon2",
       "esbuild",
-      "prisma"
+      "prisma",
+      "workerd"
     ]
   },
   "dependencies": {

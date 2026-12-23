@@ -23,6 +23,7 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { Throttle } from '@nestjs/throttler';
 import type { Response } from 'express';
 import { JwtCookieAuthGuard } from '../auth/auth.guards';
+import { UploadMemoryGuardInterceptor } from '../common/upload-guard.util';
 import { AiProviderConfigService } from '../ai-providers/ai-providers.module';
 import { ApiUsageService } from '../telemetry/api-usage.module';
 import {
@@ -90,7 +91,10 @@ export interface SynthesizedSpeechResult {
 }
 
 const CACHE_MAX_ENTRIES = 100;
-const CACHE_MAX_TOTAL_BYTES = 30 * 1024 * 1024; // 30 MB
+const CACHE_MAX_TOTAL_BYTES = Math.max(
+  2 * 1024 * 1024,
+  Number(process.env.TTS_CACHE_MAX_BYTES || 30 * 1024 * 1024),
+); // Default 30 MB (8 MB on Render Free)
 const CACHE_TTL_MS = 30 * 60 * 1000; // 30 minutes
 
 @Injectable()
@@ -753,6 +757,7 @@ export class TtsController {
   @Post('transcribe')
   @Throttle({ default: { ttl: 60_000, limit: 35 } })
   @UseInterceptors(
+    UploadMemoryGuardInterceptor,
     FileInterceptor('file', {
       limits: { fileSize: SARVAM_STT_MAX_BYTES },
     }),

@@ -1,3 +1,4 @@
+
 <div align="center">
 
 # Inquire-X
@@ -217,7 +218,7 @@ Executed live against Neon PostgreSQL (`pgvector 0.8.7`) and `BAAI/bge-m3` via `
 | **Embedding & Extraction (`services/embedding-service`)** | Python 3.12+, FastAPI, Uvicorn, `sentence-transformers` (`BAAI/bge-m3`), PyTorch, PyMuPDF, `python-docx`, Tesseract OCR (`eng+hin`) |
 | **Database & Search** | PostgreSQL 18 (Neon) with `pgvector` (HNSW cosine), `pg_trgm`, `unaccent`, and native `tsvector` GIN Full-Text Search |
 | **Voice & LLM AI** | Sarvam AI (`sarvam-105b-conversations`, `bulbul:v4-flash` TTS, `saaras:v4` STT, `mayura:v1` Translate), optional Gemini fallback |
-| **Infrastructure** | Vercel (Frontend), Render Blueprint (`render.yaml`: API, Private BGE-M3 Docker Service, Redis, ClamAV), Cloudflare R2 / AWS S3 |
+| **Infrastructure (Zero-Cost Tier)** | Cloudflare Workers Free (Static Export + Same-Origin API/WebSocket Proxy), Render Free Web Service (`render.yaml`), Neon Free PostgreSQL + `pgvector`, Cloudflare Workers AI (`@cf/baai/bge-m3`), Supabase Storage Free (S3), Resend Free |
 
 ---
 
@@ -251,7 +252,7 @@ Inquire-X/
 │       └── Dockerfile                # Production Docker image with tesseract-ocr (eng + hin)
 ├── docs/
 │   └── screenshots/                  # Application screenshots featured in this README
-├── render.yaml                       # Render Blueprint (API, BGE-M3 pserv, Redis, ClamAV)
+├── render.yaml                       # Render Free Blueprint (API + DB_WORKER + memory safeguards)
 ├── .env.example                      # Complete environment variable reference
 └── RAG_*.md / EMBEDDING_SERVICE.md   # Architecture, Retrieval, Security, Evaluation & Deployment guides
 ```
@@ -331,14 +332,29 @@ pnpm --filter @inquire-x/api run rag:backfill-private
 
 ---
 
-## Cloud Deployment Topology
+## Cloud Deployment Topology (Zero-Cost Tier vs. Production)
 
-Inquire-X is architected for a clean split cloud deployment defined in [render.yaml](./render.yaml):
-- **Vercel:** Hosts `apps/web` (Next.js 15) with `NEXT_PUBLIC_API_URL` pointed to the Render API.
-- **Render Web Service (`inquire-x-api`):** Runs NestJS + Socket.IO with automated `preDeployCommand: pnpm --filter @inquire-x/api run db:migrate:deploy`, `COOKIE_SAME_SITE=none`, and `TRUST_PROXY=1`.
-- **Render Private Service (`inquire-x-embedding-service`):** Runs `services/embedding-service/Dockerfile` (`BAAI/bge-m3` + Tesseract `eng+hin`) on a `pro` (4 GB RAM) private instance with a 10 GB persistent `/var/cache/huggingface` disk — never exposed publicly.
-- **Render Managed Redis (`inquire-x-redis`) & Private ClamAV (`inquire-x-clamav`):** Powers BullMQ background ingestion and TCP `INSTREAM` malware scanning.
-- **Neon PostgreSQL & Cloudflare R2 / AWS S3:** Durable `pgvector` database and private SSE-encrypted object storage.
+### Zero-Cost Deployment Architecture ($0/month — Suitable for Academic Demonstration & Evaluation)
+
+Configured in [render.yaml](./render.yaml) and [apps/web/wrangler.jsonc](./apps/web/wrangler.jsonc) with **no paid subscriptions, no credit card requirements, and no automatic paid upgrades**:
+
+- **Cloudflare Workers Free (`apps/web`):** Serves the Next.js 15 static export (`output: 'export'`) directly from Cloudflare's edge `ASSETS` (0 ms Worker CPU for static pages/assets) and uses [apps/web/worker.ts](./apps/web/worker.ts) (`~1.4 KiB` gzipped) to handle `/user/advocates/:id` deep links and proxy `/api/*` + `/socket.io/*` same-origin to Render. This keeps `HttpOnly` auth cookies strictly first-party (`SameSite=Lax; Secure`), avoiding Safari/Brave third-party cookie blocking.
+- **Render Free Web Service (`inquire-x-api`):** Runs NestJS + Socket.IO + Neon-backed `DB_WORKER` (`KB_WORKER_CONCURRENCY=1`, `NODE_OPTIONS=--max-old-space-size=384`, `10 MB` upload caps, `MAX_CONCURRENT_UPLOADS=2`, `PDF_MAX_PAGES=80`, `TTS_CACHE_MAX_BYTES=8 MB`). Runs additive-only idempotent `db:migrate:deploy` in `buildCommand` with a destructive-SQL pre-check.
+- **Neon Free PostgreSQL (`pgvector`):** Stores relational data, 1024-dim dense vectors (HNSW), PostgreSQL `tsvector` GIN FTS indexes, and persistent `DB_WORKER` ingestion jobs (use pooled `-pooler` URL with `?schema=inquire_x&connection_limit=5`).
+- **Cloudflare Workers AI Free (`@cf/baai/bge-m3`):** Generates 1024-dim L2-normalized multilingual embeddings (10,000 Neurons/day free; strict `embedding_model` SQL isolation prevents mixing vectors across models).
+- **Supabase Storage Free (S3-Compatible Private Bucket):** Durable private storage for Knowledge Base documents, private chat files, advocate verification certificates, and chat attachments (1 GB storage, 50 MB max/file, 5 GB egress/mo; fail-closed in production if unset).
+- **Sarvam AI & Resend Free:** Sarvam AI powers chat, STT, and TTS using finite prepaid/signup credits (not unlimited free); Resend Free provides 3,000 transactional emails/month (100/day).
+
+#### Known Free-Tier Limitations (Why This Tier Is NOT Ready for Real Public Production)
+
+- **Cold Starts & Availability:** Render Free spins down after 15 minutes of inactivity (~30–50s wake latency, dropping active Socket.IO/WebRTC sessions) and suspends at 750 instance hrs/month or 100 GB egress/month; Neon Free suspends after 5 minutes idle; **Supabase Free auto-pauses after 7 consecutive days of inactivity** until manually restored in the Dashboard.
+- **512 MB Memory Ceiling:** Concurrent large file uploads are bounded (`HTTP 503 UPLOAD_BUSY`), private image OCR (`tesseract.js`) is disabled (`PRIVATE_IMAGE_OCR_ENABLED=false`), and cross-encoder reranking is disabled (`RERANKER_ENABLED=false`).
+- **No Scanned-PDF OCR or Live Antivirus:** Without the self-hosted Python container and ClamAV daemon, scanned image-only PDFs fail ingestion honestly (`ocrStatus: 'UNAVAILABLE'`), and uploaded documents permanently record `malwareScanStatus: 'UNAVAILABLE_HEURISTIC_ONLY'` (heuristic signature inspection only — never labeled malware-free).
+- **Quota Caps:** Cloudflare Workers Free enforces 100,000 Worker requests/day (including proxied API calls) and 10 ms CPU/request; Cloudflare Workers AI enforces 10,000 Neurons/day; Sarvam AI calls stop once credits reach ₹0.
+
+### Real Public Production Upgrade Path
+
+For live public legal-services deployment with real clients and confidential documents, upgrade to dedicated paid infrastructure: always-on backend containers (≥ 2–4 GB RAM) with paid `preDeployCommand` migrations, a private self-hosted `services/embedding-service` container (4–8 GB RAM for `BAAI/bge-m3` + Tesseract OCR + optional reranker), managed Redis for BullMQ, a private ClamAV TCP `INSTREAM` scanner, non-pausing S3/R2 object storage, and a custom domain.
 
 ---
 

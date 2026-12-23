@@ -49,6 +49,7 @@ import {
   RbacGuard,
   RequireRoles,
 } from '../auth/auth.guards';
+import { UploadMemoryGuardInterceptor } from '../common/upload-guard.util';
 import { PrismaService } from '../prisma/prisma.module';
 import { BgeEmbeddingClientService } from './bge-embedding-client.service';
 import { HybridRetrievalService } from './hybrid-retrieval.service';
@@ -472,10 +473,19 @@ export class KnowledgeBaseService implements OnModuleInit {
     }
 
     const parser = new PDFParse({ data: buf });
+    const maxPdfPages = Math.max(
+      10,
+      Number(process.env.PDF_MAX_PAGES || (process.env.NODE_ENV === 'production' ? 80 : 150)),
+    );
     try {
       const res = await parser.getText();
       const pages: StructuredExtractedPage[] = [];
       if (Array.isArray(res.pages) && res.pages.length > 0) {
+        if (res.pages.length > maxPdfPages) {
+          throw new Error(
+            `PDF exceeds maximum ${maxPdfPages}-page memory limit (${res.pages.length} pages). Split the document into smaller parts before uploading.`,
+          );
+        }
         res.pages.forEach((p, idx) => {
           const t = (p.text || '').trim();
           if (t) pages.push({ pageNumber: p.num ?? idx + 1, text: t });
@@ -528,7 +538,7 @@ export class KnowledgeBaseService implements OnModuleInit {
       ]);
       if (!doc || !version) return;
 
-      const buf = await this.storage.getPrivateObject(version);
+      let buf: Buffer | null = await this.storage.getPrivateObject(version);
 
       // Stage 3: Structured Extraction (Python PyMuPDF/Docling/python-docx/OCR first, Node fallback)
       await updateProgress(35, 'EXTRACTING_STRUCTURE');
@@ -593,6 +603,9 @@ export class KnowledgeBaseService implements OnModuleInit {
         lowQualityPages = fallback.lowQualityPages;
         structureJson = fallback.structureJson;
       }
+
+      // Release raw file buffer before chunking & embedding to minimize 512 MB RSS footprint
+      buf = null;
 
       // Stage 4: Prompt-Injection Signal Audit (preserves authentic legal text; LLM prompt enforces data isolation)
       await updateProgress(50, 'NORMALIZING_AND_INSPECTING');
@@ -836,15 +849,24 @@ export class KnowledgeBaseService implements OnModuleInit {
   }
 
   async getDiagnostics() {
+    const activeCfg = this.bgeClient.getConfiguredModel();
     const [serviceInfo, queueStats, migrationCounts, recentLogs] = await Promise.all([
       this.bgeClient.getServiceInfo(true),
       this.queue.getQueueStats(),
       this.prisma.$queryRaw<
-        { total_chunks: bigint; bge_1024_chunks: bigint; legacy_256_chunks: bigint }[]
+        {
+          total_chunks: bigint;
+          bge_1024_chunks: bigint;
+          active_model_chunks: bigint;
+          other_model_1024_chunks: bigint;
+          legacy_256_chunks: bigint;
+        }[]
       >(Prisma.sql`
         SELECT
           COUNT(*)::bigint AS total_chunks,
           COUNT(*) FILTER (WHERE embedding_1024 IS NOT NULL)::bigint AS bge_1024_chunks,
+          COUNT(*) FILTER (WHERE embedding_1024 IS NOT NULL AND embedding_model = ${activeCfg.model})::bigint AS active_model_chunks,
+          COUNT(*) FILTER (WHERE embedding_1024 IS NOT NULL AND embedding_model IS DISTINCT FROM ${activeCfg.model})::bigint AS other_model_1024_chunks,
           COUNT(*) FILTER (WHERE embedding_1024 IS NULL AND array_length(embedding, 1) > 0)::bigint AS legacy_256_chunks
         FROM inquire_x.knowledge_base_chunks
       `),
@@ -873,6 +895,8 @@ export class KnowledgeBaseService implements OnModuleInit {
     const counts = migrationCounts[0] ?? {
       total_chunks: 0n,
       bge_1024_chunks: 0n,
+      active_model_chunks: 0n,
+      other_model_1024_chunks: 0n,
       legacy_256_chunks: 0n,
     };
 
@@ -884,10 +908,14 @@ export class KnowledgeBaseService implements OnModuleInit {
       },
       queue: queueStats,
       vectorMigration: {
+        activeEmbeddingModel: activeCfg.model,
         totalChunks: Number(counts.total_chunks),
         bge1024Chunks: Number(counts.bge_1024_chunks),
+        activeModelChunks: Number(counts.active_model_chunks),
+        otherModel1024Chunks: Number(counts.other_model_1024_chunks),
         legacy256Chunks: Number(counts.legacy_256_chunks),
-        migrationComplete: Number(counts.legacy_256_chunks) === 0,
+        migrationComplete:
+          Number(counts.legacy_256_chunks) === 0 && Number(counts.other_model_1024_chunks) === 0,
       },
       retrievalMetrics: {
         sampleCount: recentLogs.length,
@@ -2114,6 +2142,7 @@ export class AdminKnowledgeBaseController {
   @RequireRoles('ADMIN')
   @Throttle({ default: { ttl: 60_000, limit: 20 } })
   @UseInterceptors(
+    UploadMemoryGuardInterceptor,
     FileInterceptor('file', {
       limits: { fileSize: KB_MAX_FILE_BYTES },
     }),
@@ -2147,6 +2176,7 @@ export class AdminKnowledgeBaseController {
   @RequireRoles('ADMIN')
   @Throttle({ default: { ttl: 60_000, limit: 15 } })
   @UseInterceptors(
+    UploadMemoryGuardInterceptor,
     FileInterceptor('file', {
       limits: { fileSize: KB_MAX_FILE_BYTES },
     }),

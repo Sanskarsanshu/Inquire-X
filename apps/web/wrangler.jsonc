@@ -1,0 +1,26 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "inquire-x-web",
+  "main": "worker.ts",
+  "compatibility_date": "2026-12-17",
+  "assets": {
+    "directory": "./out",
+    "binding": "ASSETS",
+    "html_handling": "drop-trailing-slash",
+    "not_found_handling": "none",
+    "run_worker_first": [
+      "/api/*",
+      "/socket.io/*",
+      "/health/*"
+    ]
+  },
+  "vars": {
+    "API_ORIGIN": ""
+  },
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+}

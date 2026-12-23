@@ -574,6 +574,7 @@ export class HybridRetrievalService {
       const embedRes = await this.bgeClient.embedTexts([analyzed.originalQuery], 'query');
       if (embedRes.vectors.length === 1) {
         denseChannelRan = true;
+        const activeEmbeddingModel = embedRes.model;
         const vecLit = this.bgeClient.toPgVectorLiteral(embedRes.vectors[0]);
         denseRows = await this.prisma.$queryRaw<RawPrivRow[]>(Prisma.sql`
           SELECT
@@ -594,6 +595,7 @@ export class HybridRetrievalService {
             AND d.owner_user_id = ${params.ownerUserId}::uuid
             AND c.document_id = ANY(${params.documentIds}::uuid[])
             AND c.embedding_1024 IS NOT NULL
+            AND c.embedding_model = ${activeEmbeddingModel}
           ORDER BY c.embedding_1024 OPERATOR(public.<=>) ${vecLit}::public.vector ASC
           LIMIT 20
         `);
@@ -602,7 +604,7 @@ export class HybridRetrievalService {
         }
       }
     } catch {
-      // Fall back cleanly to FTS/lexical when BGE-M3 service or 1024-dim vector not yet populated
+      // Fall back cleanly to FTS/lexical when embedding service unavailable or model vectors not yet populated
     }
 
     let kwRows: RawPrivRow[] = [];

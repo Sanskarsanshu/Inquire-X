@@ -35,6 +35,7 @@ import { PrismaService } from '../prisma/prisma.module';
 import { AuditService } from '../audit/audit.module';
 import { RealtimeService } from '../realtime/realtime.module';
 import { ObjectStorageService } from '../rag/storage.service';
+import { UploadMemoryGuardInterceptor } from '../common/upload-guard.util';
 import {
   JwtCookieAuthGuard,
   RbacGuard,
@@ -76,7 +77,10 @@ function getClientIp(req: Request): string {
   return req.ip || '127.0.0.1';
 }
 
-const MAX_CHAT_ATTACHMENT_BYTES = 20 * 1024 * 1024; // 20 MB
+const MAX_CHAT_ATTACHMENT_BYTES = Math.max(
+  1024 * 1024,
+  Number(process.env.CHAT_ATTACHMENT_MAX_BYTES || 20 * 1024 * 1024),
+); // Default 20 MB (10 MB on Render Free)
 const BLOCKED_EXTENSIONS = new Set([
   '.exe', '.bat', '.cmd', '.sh', '.ps1', '.msi', '.js', '.mjs', '.cjs', '.html', '.htm', '.svg',
 ]);
@@ -272,6 +276,12 @@ export class AdvocatesService {
 
   async getAdvocateDetail(viewerUserId: string, advocateProfileId: string) {
     await this.assertDirectoryEnabled();
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(advocateProfileId)) {
+      throw new NotFoundException({
+        code: 'ADVOCATE_NOT_FOUND',
+        message: 'Advocate profile not found or not currently verified.',
+      });
+    }
     const demoMode = await this.isFlagEnabled('DEMO_VERIFICATION_MODE');
 
     const profile = await this.prisma.advocateProfile.findFirst({
@@ -2872,6 +2882,7 @@ export class ConversationsController {
 
   @Post(':id/attachments')
   @UseInterceptors(
+    UploadMemoryGuardInterceptor,
     FileInterceptor('file', {
       limits: { fileSize: MAX_CHAT_ATTACHMENT_BYTES },
     }),
@@ -2955,6 +2966,7 @@ export class AdvocateSelfController {
 
   @Post('documents')
   @UseInterceptors(
+    UploadMemoryGuardInterceptor,
     FileInterceptor('file', {
       limits: { fileSize: ADVOCATE_DOC_MAX_PDF_BYTES },
     }),

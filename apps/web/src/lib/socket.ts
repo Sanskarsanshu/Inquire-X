@@ -2,6 +2,9 @@ import { io, type Socket } from 'socket.io-client';
 import { API_BASE_URL } from './api';
 
 function resolveSocketOrigin(): string {
+  if (API_BASE_URL.startsWith('/')) {
+    return typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
+  }
   try {
     const u = new URL(API_BASE_URL);
     return u.origin;

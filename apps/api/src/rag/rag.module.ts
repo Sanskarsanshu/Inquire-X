@@ -38,6 +38,7 @@ import { AuthModule } from '../auth/auth.module';
 import { AiProviderConfigService } from '../ai-providers/ai-providers.module';
 import { ApiUsageService } from '../telemetry/api-usage.module';
 import { JwtCookieAuthGuard, type AuthenticatedRequest } from '../auth/auth.guards';
+import { UploadMemoryGuardInterceptor } from '../common/upload-guard.util';
 import { BgeEmbeddingClientService } from './bge-embedding-client.service';
 import { EmbeddingService } from './embedding.service';
 import {
@@ -69,7 +70,10 @@ const { PDFParse } = require('pdf-parse') as {
   };
 };
 
-const MAX_FILE_BYTES = 15 * 1024 * 1024; // 15 MB
+const MAX_FILE_BYTES = Math.max(
+  1024 * 1024,
+  Number(process.env.PRIVATE_DOC_MAX_FILE_BYTES || 15 * 1024 * 1024),
+); // Default 15 MB (10 MB on Render Free)
 
 const STOPWORDS = new Set([
   'the', 'is', 'at', 'which', 'on', 'and', 'a', 'an', 'in', 'to', 'of', 'for', 'by', 'with',
@@ -679,10 +683,20 @@ export class RagService {
 
     if (kind === 'PDF') {
       const parser = new PDFParse({ data: buf });
+      const maxPdfPages = Math.max(
+        10,
+        Number(process.env.PDF_MAX_PAGES || (process.env.NODE_ENV === 'production' ? 80 : 150)),
+      );
       try {
         const res = await parser.getText();
         const pages: ExtractedPage[] = [];
         if (Array.isArray(res.pages) && res.pages.length > 0) {
+          if (res.pages.length > maxPdfPages) {
+            throw new BadRequestException({
+              code: 'PDF_TOO_MANY_PAGES',
+              message: `PDF exceeds the ${maxPdfPages}-page processing limit (${res.pages.length} pages).`,
+            });
+          }
           res.pages.forEach((p, idx) => {
             const t = (p.text || '').trim();
             if (t) pages.push({ pageNumber: p.num ?? idx + 1, text: t });
@@ -696,7 +710,16 @@ export class RagService {
       }
     }
 
-    // IMAGE -> real local OCR via tesseract.js
+    // IMAGE -> optional local OCR via tesseract.js (disabled on 512 MB Render Free to prevent OOM kills)
+    const imageOcrEnabled =
+      (process.env.PRIVATE_IMAGE_OCR_ENABLED ?? 'true').trim().toLowerCase() !== 'false';
+    if (!imageOcrEnabled) {
+      this.logger.warn(
+        'Private image OCR is disabled (PRIVATE_IMAGE_OCR_ENABLED=false) to stay within 512 MB memory bounds.',
+      );
+      return { method: 'IMAGE_OCR_DISABLED', pages: [] };
+    }
+
     const worker = await createWorker('eng');
     try {
       const {
@@ -1954,6 +1977,7 @@ export class RagController {
 
   @Post('documents')
   @UseInterceptors(
+    UploadMemoryGuardInterceptor,
     FileInterceptor('file', {
       limits: { fileSize: MAX_FILE_BYTES },
     }),
