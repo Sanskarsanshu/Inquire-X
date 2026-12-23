@@ -1,0 +1,42 @@
+{
+  "generatedAt": "2026-12-23T09:51:41.869Z",
+  "datasetVersion": "1.0.0",
+  "bgeM3ServiceReady": true,
+  "rerankerEnabled": false,
+  "baseline": {
+    "engine": "legacy-256d-inquirex-hybrid-v1",
+    "totalQuestions": 55,
+    "answerableQuestions": 46,
+    "recallAt5": 0.5,
+    "recallAt10": 0.5,
+    "precisionAt5": 0.4457,
+    "mrr": 0.5,
+    "ndcgAt5": 0.5,
+    "audienceIsolationPassRate": 1,
+    "isolationViolations": 0,
+    "abstentionAccuracy": 1,
+    "avgLatencyMs": 0,
+    "p95LatencyMs": 1,
+    "englishRecallAt5": 0.5938,
+    "hindiRecallAt5": 0.3333,
+    "hinglishRecallAt5": 0.2
+  },
+  "production": {
+    "engine": "bge-m3-1024d-pgvector-fts-rrf",
+    "totalQuestions": 55,
+    "answerableQuestions": 46,
+    "recallAt5": 1,
+    "recallAt10": 1,
+    "precisionAt5": 0.7051,
+    "mrr": 1,
+    "ndcgAt5": 1,
+    "audienceIsolationPassRate": 1,
+    "isolationViolations": 0,
+    "abstentionAccuracy": 1,
+    "avgLatencyMs": 586,
+    "p95LatencyMs": 649,
+    "englishRecallAt5": 1,
+    "hindiRecallAt5": 1,
+    "hinglishRecallAt5": 1
+  }
+}

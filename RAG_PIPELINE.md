@@ -3602,3 +3602,27 @@ Public legal knowledge must remain separate from confidential matter documents. 
 The quality of Inquire-X's RAG system will not be measured by how confidently it writes. It will be measured by the correctness of its retrieval, the reliability of its sources, the integrity of its citations, the quality of its bilingual explanations, and its ability to protect confidential legal information.
 
 **End of specification.**
+
+
+---
+
+# Appendix A — Implemented Production Legal RAG Pipeline (Live Codebase State)
+
+> **Updated:** 2026-12-23 · **Status:** Implemented & verified in repository
+
+This appendix reconciles the specification above with the actual implemented production RAG system:
+
+| Stage | Implemented Component | Actual Technology / Details |
+|---|---|---|
+| **Embedding Service** | `services/embedding-service/` | Python FastAPI hosting `BAAI/bge-m3` (1024-dim dense multilingual embeddings, loaded once at startup, internal Bearer auth) + optional `BAAI/bge-reranker-v2-m3`. |
+| **Vector Database** | `apps/api/prisma/schema.prisma` + `prisma/sql/001_pgvector_fts_indexes.sql` | PostgreSQL 18 + **`pgvector 0.8.7`** (`public.vector(1024)` with HNSW cosine indexes `idx_kb_chunks_embedding_1024_hnsw` & `idx_user_doc_chunks_embedding_1024_hnsw`), replacing FAISS with unified transactional SQL filtering. |
+| **Keyword Retrieval** | `apps/api/src/rag/hybrid-retrieval.service.ts` | PostgreSQL Full-Text Search `tsvector` + GIN (`idx_kb_chunks_search_tsv_gin`) ranked with `ts_rank_cd` + exact statutory section boost. |
+| **Fusion & Reranking** | `apps/api/src/rag/hybrid-retrieval.service.ts` | Reciprocal Rank Fusion (`k = 60`) over top-30 dense + top-30 keyword candidates, followed by `BAAI/bge-reranker-v2-m3` (with transparent fallback logging when disabled/unavailable). |
+| **Document Extraction** | `services/embedding-service/app/extraction_service.py` | Docling (when installed) + PyMuPDF (`fitz`) page/table/OCR extraction + `python-docx` + UTF-8 TXT, with Node fallback (`pdf-parse` / `mammoth`). |
+| **Legal-Aware Chunker** | `apps/api/src/rag/legal-chunker.util.ts` | `legal-v2` hierarchical chunker (~500 target tokens, 75 overlap) preserving Part/Chapter/Section/Subsection/Clause/Proviso/Tables and `pageStart..pageEnd` provenance. |
+| **File Storage & AV** | `apps/api/src/rag/storage.service.ts` | Private S3 / Cloudflare R2 (`@aws-sdk/client-s3`) with private local dev fallback and real ClamAV TCP `INSTREAM` scanner (honestly marks `UNAVAILABLE_HEURISTIC_ONLY` when ClamAV is absent). |
+| **Background Jobs** | `apps/api/src/rag/ingestion-queue.service.ts` | Persistent `knowledge_base_ingestion_jobs` table backed by BullMQ + Redis (`REDIS_URL`) or crash-recovering PostgreSQL `DB_WORKER` with exponential backoff & dead-letter tracking. |
+| **LLM Generation** | `apps/api/src/rag/rag.module.ts` | Sarvam AI (`sarvam-105b-conversations` via encrypted runtime vault) + optional Gemini fallback + zero-hallucination extractive fallback. |
+| **Evaluation** | `apps/api/src/scripts/rag-eval/` | 55-question bilingual Indian legal benchmark (`dataset.json` + `run-eval.ts`) comparing legacy 256-dim vs BGE-M3 hybrid pipeline. |
+
+See companion documents: `RAG_ARCHITECTURE.md`, `EMBEDDING_SERVICE.md`, `RAG_RETRIEVAL.md`, `RAG_SECURITY.md`, `RAG_MIGRATION.md`, `RAG_EVALUATION.md`, and `RAG_DEPLOYMENT.md`.

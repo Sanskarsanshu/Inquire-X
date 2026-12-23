@@ -27,6 +27,7 @@ import { generateOpaqueToken } from '../common/crypto.util';
 import type { RequestWithMeta } from '../common/http.filter';
 import { PrismaService } from '../prisma/prisma.module';
 import {
+  ChangePasswordDto,
   ForgotPasswordDto,
   LoginDto,
   RegisterDto,
@@ -106,6 +107,7 @@ export class AuthController {
           challengeToken: result.challengeToken,
           totpSecret: result.totpSecret,
           otpauthUri: result.otpauthUri,
+          qrCodeDataUrl: result.qrCodeDataUrl,
         },
         meta: { requestId: req.requestId },
       };
@@ -244,6 +246,52 @@ export class AuthController {
     };
   }
 
+  @Post('sessions/revoke-others')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(JwtCookieAuthGuard)
+  async revokeOtherSessions(@Req() req: AuthenticatedRequest) {
+    const p = req.principal!;
+    const data = await this.auth.revokeOtherSessions(
+      p.userId,
+      p.sessionId,
+      p.roles[0] ?? 'USER',
+      this.reqMeta(req),
+    );
+    return {
+      success: true,
+      data,
+      meta: { requestId: req.requestId },
+    };
+  }
+
+  @Post('change-password')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(JwtCookieAuthGuard)
+  @Throttle({ default: { limit: 6, ttl: 60_000 } })
+  async changePassword(@Body() dto: ChangePasswordDto, @Req() req: AuthenticatedRequest) {
+    const p = req.principal!;
+    const data = await this.auth.changePassword(p.userId, p.sessionId, dto, this.reqMeta(req));
+    return {
+      success: true,
+      data: { changed: true, ...data },
+      meta: { requestId: req.requestId },
+    };
+  }
+
+  @Post('resend-verification')
+  @HttpCode(HttpStatus.OK)
+  @UseGuards(JwtCookieAuthGuard)
+  @Throttle({ default: { limit: 3, ttl: 60_000 } })
+  async resendVerification(@Req() req: AuthenticatedRequest) {
+    const p = req.principal!;
+    const data = await this.auth.resendVerificationEmail(p.userId, this.reqMeta(req));
+    return {
+      success: true,
+      data,
+      meta: { requestId: req.requestId },
+    };
+  }
+
   @Post('verify-email')
   @HttpCode(HttpStatus.OK)
   async verifyEmail(@Body() dto: VerifyEmailDto, @Req() req: RequestWithMeta) {
@@ -299,10 +347,12 @@ export class AuthController {
   ) {
     const webUrl = process.env.WEB_URL || 'http://localhost:3000';
     const stateCookie = req.cookies?.[OAUTH_STATE_COOKIE];
+    const originPortal = this.auth.extractOAuthPortalFromState(stateCookie);
+    const loginPath = originPortal === 'advocate' ? '/advocate/login' : '/auth/login';
     clearOAuthStateCookie(res);
 
     if (oauthError || !code || !state) {
-      res.redirect(`${webUrl}/auth/login?error=oauth_cancelled`);
+      res.redirect(`${webUrl}${loginPath}?error=oauth_cancelled`);
       return;
     }
 
@@ -316,7 +366,7 @@ export class AuthController {
       setAuthCookies(res, session);
       res.redirect(`${webUrl}${redirectPath}`);
     } catch {
-      res.redirect(`${webUrl}/auth/login?error=oauth_failed`);
+      res.redirect(`${webUrl}${loginPath}?error=oauth_failed`);
     }
   }
 }

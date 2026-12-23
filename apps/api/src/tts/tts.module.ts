@@ -11,6 +11,7 @@ import {
   Injectable,
   Logger,
   Module,
+  Optional,
   Post,
   Res,
   ServiceUnavailableException,
@@ -22,6 +23,8 @@ import { FileInterceptor } from '@nestjs/platform-express';
 import { Throttle } from '@nestjs/throttler';
 import type { Response } from 'express';
 import { JwtCookieAuthGuard } from '../auth/auth.guards';
+import { AiProviderConfigService } from '../ai-providers/ai-providers.module';
+import { ApiUsageService } from '../telemetry/api-usage.module';
 import {
   CODEC_MIME_MAP,
   SARVAM_DEFAULT_CODEC,
@@ -96,7 +99,15 @@ export class TtsService {
   private readonly cache = new Map<string, CachedAudioEntry>();
   private cacheBytes = 0;
 
+  constructor(
+    @Optional() private readonly apiUsage?: ApiUsageService,
+    @Optional() private readonly aiProviders?: AiProviderConfigService,
+  ) {}
+
   private getApiKey(): string {
+    if (this.aiProviders) {
+      return this.aiProviders.getActiveKey('SARVAM_AI');
+    }
     return (process.env.SARVAM_API_KEY || '').trim();
   }
 
@@ -251,6 +262,7 @@ export class TtsService {
       }
     };
 
+    const sttStartMs = Date.now();
     let res: globalThis.Response | null = null;
     let usedModel = primaryModel;
     for (let i = 0; i < modelsToTry.length; i++) {
@@ -265,8 +277,24 @@ export class TtsService {
       break;
     }
 
+    const sttLatencyMs = Date.now() - sttStartMs;
     if (!res || !res.ok) {
       const status = res?.status ?? 502;
+      this.apiUsage?.record({
+        provider: 'SARVAM_AI',
+        service: 'stt',
+        envKeyName: 'SARVAM_API_KEY',
+        model: usedModel,
+        statusCode: status,
+        success: false,
+        latencyMs: sttLatencyMs,
+        inputUnits: file.buffer.length,
+        unitType: 'bytes',
+        errorCode: `HTTP_${status}`,
+      });
+      if (status === 401 || status === 402 || status === 403 || status === 429 || status >= 500) {
+        this.aiProviders?.reportRuntimeError('SARVAM_AI', status);
+      }
       this.logger.warn(`Sarvam STT returned HTTP ${status} (model=${usedModel})`);
       if (status === 401 || status === 403) {
         throw new BadGatewayException({
@@ -308,6 +336,18 @@ export class TtsService {
     }
 
     const transcript = typeof json.transcript === 'string' ? json.transcript.trim() : '';
+    this.apiUsage?.record({
+      provider: 'SARVAM_AI',
+      service: 'stt',
+      envKeyName: 'SARVAM_API_KEY',
+      model: usedModel,
+      statusCode: res.status,
+      success: true,
+      latencyMs: sttLatencyMs,
+      inputUnits: file.buffer.length,
+      outputUnits: transcript.length,
+      unitType: 'bytes',
+    });
     const rawLangCode = typeof json.language_code === 'string' ? json.language_code.trim() : '';
     const languageProbability =
       typeof json.language_probability === 'number' && Number.isFinite(json.language_probability)
@@ -484,6 +524,19 @@ export class TtsService {
 
     const cached = this.readCache(cacheKey);
     if (cached) {
+      this.apiUsage?.record({
+        provider: 'SARVAM_AI',
+        service: 'tts',
+        envKeyName: 'SARVAM_API_KEY',
+        model: cached.model,
+        statusCode: 200,
+        success: true,
+        cacheHit: true,
+        latencyMs: 1,
+        inputUnits: cleaned.length,
+        outputUnits: cached.buffer.length,
+        unitType: 'chars',
+      });
       return {
         buffer: cached.buffer,
         mimeType: cached.mimeType,
@@ -505,6 +558,7 @@ export class TtsService {
       output_audio_codec: codec,
     };
 
+    const ttsStartMs = Date.now();
     const controller = new AbortController();
     const timeoutMs = this.getTimeoutMs();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -522,7 +576,20 @@ export class TtsService {
       });
     } catch (err) {
       clearTimeout(timer);
-      if (err instanceof Error && err.name === 'AbortError') {
+      const isAbort = err instanceof Error && err.name === 'AbortError';
+      this.apiUsage?.record({
+        provider: 'SARVAM_AI',
+        service: 'tts',
+        envKeyName: 'SARVAM_API_KEY',
+        model,
+        statusCode: isAbort ? 504 : 502,
+        success: false,
+        latencyMs: Date.now() - ttsStartMs,
+        inputUnits: cleaned.length,
+        unitType: 'chars',
+        errorCode: isAbort ? 'TTS_PROVIDER_TIMEOUT' : 'TTS_PROVIDER_UNREACHABLE',
+      });
+      if (isAbort) {
         this.logger.warn(`Sarvam TTS request timed out after ${timeoutMs}ms (lang=${language})`);
         throw new GatewayTimeoutException({
           code: 'TTS_PROVIDER_TIMEOUT',
@@ -538,7 +605,29 @@ export class TtsService {
       clearTimeout(timer);
     }
 
+    const ttsLatencyMs = Date.now() - ttsStartMs;
     if (!res.ok) {
+      this.apiUsage?.record({
+        provider: 'SARVAM_AI',
+        service: 'tts',
+        envKeyName: 'SARVAM_API_KEY',
+        model,
+        statusCode: res.status,
+        success: false,
+        latencyMs: ttsLatencyMs,
+        inputUnits: cleaned.length,
+        unitType: 'chars',
+        errorCode: `HTTP_${res.status}`,
+      });
+      if (
+        res.status === 401 ||
+        res.status === 402 ||
+        res.status === 403 ||
+        res.status === 429 ||
+        res.status >= 500
+      ) {
+        this.aiProviders?.reportRuntimeError('SARVAM_AI', res.status);
+      }
       this.logger.warn(`Sarvam TTS returned HTTP ${res.status} (lang=${language}, model=${model})`);
       if (res.status === 401 || res.status === 403) {
         throw new BadGatewayException({
@@ -606,6 +695,20 @@ export class TtsService {
       model,
       speaker,
       createdAt: Date.now(),
+    });
+
+    this.apiUsage?.record({
+      provider: 'SARVAM_AI',
+      service: 'tts',
+      envKeyName: 'SARVAM_API_KEY',
+      model,
+      statusCode: res.status,
+      success: true,
+      cacheHit: false,
+      latencyMs: ttsLatencyMs,
+      inputUnits: cleaned.length,
+      outputUnits: buffer.length,
+      unitType: 'chars',
     });
 
     return {

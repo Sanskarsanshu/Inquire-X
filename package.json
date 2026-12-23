@@ -24,5 +24,8 @@
       "esbuild",
       "prisma"
     ]
+  },
+  "dependencies": {
+    "sarvamai": "^1.1.25"
   }
 }

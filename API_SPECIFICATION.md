@@ -3496,3 +3496,100 @@ Before implementing this API specification:
 - Do not implement all endpoints in one untested generation pass.
 
 **The objective is a secure, consistent and maintainable API that supports the complete Inquire-X product while preserving privacy, legal safeguards, clear service boundaries and incremental delivery.**
+
+
+---
+
+# Appendix B — Implemented Knowledge Base, Hybrid RAG & Internal BGE-M3 API Contracts
+
+> **Updated:** 2026-12-23 · **Status:** Live in `apps/api` and `services/embedding-service`
+
+## B.1 Chatbot Hybrid RAG Endpoint (Preserved & Upgraded)
+
+### `POST /api/v1/ai/chat`
+- **Auth:** `JwtCookieAuthGuard` (Cookie JWT + CSRF)
+- **Roles:** `USER`, `ADVOCATE`, `ADMIN` (audience derived strictly server-side from JWT roles: `USER` → `['USER','BOTH']`, `ADVOCATE` → `['ADVOCATE','BOTH']`).
+- **Request:**
+  ```json
+  {
+    "message": "What is the security deposit cap under Section 11 of the Model Tenancy Act?",
+    "language": "auto",
+    "responseStyle": "SIMPLE",
+    "documentIds": []
+  }
+  ```
+- **Response (`201` / `200`):**
+  ```json
+  {
+    "success": true,
+    "data": {
+      "grounded": true,
+      "usedPrivateDocuments": false,
+      "usedKnowledgeBase": true,
+      "language": "en",
+      "responseStyle": "SIMPLE",
+      "text": "...",
+      "citations": [
+        {
+          "id": "kb-cit-1-a1b2c3d4",
+          "chunkId": "...",
+          "title": "Model Tenancy Act 2021",
+          "category": "Property & Tenancy Law",
+          "authority": "Ministry of Housing and Urban Affairs · Property & Tenancy Law · v1",
+          "authorityType": "OFFICIAL_LEGISLATION",
+          "jurisdiction": "India",
+          "section": "CHAPTER II TENANCY › SECTION 11 SECURITY DEPOSIT",
+          "page": 1,
+          "pageEnd": 1,
+          "versionNumber": 1,
+          "effectiveDate": "2021-06-02T00:00:00.000Z",
+          "documentType": "KNOWLEDGE_BASE",
+          "excerpt": "...",
+          "sourceUrl": "#knowledge-base",
+          "documentId": "...",
+          "retrievalChannels": ["dense", "keyword"]
+        }
+      ],
+      "disclaimer": "...",
+      "retrievalMeta": {
+        "queryId": "q_...",
+        "embeddingModel": "BAAI/bge-m3",
+        "rerankerUsed": false,
+        "denseCount": 12,
+        "keywordCount": 8,
+        "fusedCount": 14,
+        "cacheHit": false
+      }
+    }
+  }
+  ```
+
+## B.2 Admin Knowledge Base Endpoints (Admin + MFA Only)
+
+All routes under `/api/v1/admin/knowledge-base` require `JwtCookieAuthGuard`, `RbacGuard`, `@RequireRoles('ADMIN')` (single-admin + mandatory MFA), and CSRF.
+
+| Method | Endpoint | Rate Limit | Description |
+|---|---|---|---|
+| `GET` | `/api/v1/admin/knowledge-base` | Default | Filterable list (`q`, `category`, `audience`, `status`), KPI summary, categories, recent KB audit trail |
+| `GET` | `/api/v1/admin/knowledge-base/diagnostics` | Default | Live BGE-M3 readiness, reranker status, extractor availability, storage provider, queue stats, migration counts, retrieval latency metrics |
+| `POST` | `/api/v1/admin/knowledge-base/migrate-embeddings` | 5/min | Shadow re-embeds legacy 256-dim chunks into 1024-dim `pgvector` `BAAI/bge-m3` |
+| `GET` | `/api/v1/admin/knowledge-base/:id` | Default | Full document provenance, version history (no `storagePath`), ingestion job history, chunk previews, audits |
+| `POST` | `/api/v1/admin/knowledge-base/upload` | 20/min | Multipart upload (`.pdf`/`.docx`/`.txt`, `<=20MB`) + legal authority metadata; queues async indexing (`INDEXED`, never auto-published) |
+| `POST` | `/api/v1/admin/knowledge-base/:id/replace` | 15/min | Uploads `v(N+1)` for async indexing while keeping current published `activeVersionId` live |
+| `PATCH` | `/api/v1/admin/knowledge-base/:id` | Default | Updates metadata, audience, jurisdiction, authority type, source URL, and dates; atomically syncs chunk permissions |
+| `POST` | `/api/v1/admin/knowledge-base/:id/publish` | Default | Explicitly publishes latest indexed version (verifies 100% `embedding_1024` coverage) |
+| `POST` | `/api/v1/admin/knowledge-base/:id/versions/:versionId/publish` | Default | Atomically switches `activeVersionId` to target indexed version (`SUPERSEDED` on prior) |
+| `POST` | `/api/v1/admin/knowledge-base/:id/versions/:versionId/rollback` | Default | Atomically rolls back `activeVersionId` to a superseded/indexed version |
+| `POST` | `/api/v1/admin/knowledge-base/:id/disable` | Default | Immediately removes document from chatbot retrieval (`DISABLED`) |
+| `POST` | `/api/v1/admin/knowledge-base/:id/archive` | Default | Archives document (`ARCHIVED`) and removes from retrieval |
+| `POST` | `/api/v1/admin/knowledge-base/:id/reprocess` | 15/min | Re-queues latest version for indexing and increments `retryCount` |
+| `DELETE` | `/api/v1/admin/knowledge-base/:id` | Default | Deletes document, chunks, versions, and private stored binaries + records audit log |
+
+## B.3 Internal Embedding Service API (`services/embedding-service`, Private Network Only)
+
+- `GET /health` — Liveness (`200`, never loads model)
+- `GET /ready` — Readiness (`200` only when `BAAI/bge-m3` loaded; `503` otherwise)
+- `GET /v1/model-info` — Model name, revision, dimension (`1024`), device, load time, reranker & extractor status
+- `POST /v1/embeddings` — Bearer-authenticated batch dense 1024-dim embeddings (`texts[]`, `task: "document" | "query"`)
+- `POST /v1/rerank` — Bearer-authenticated `BAAI/bge-reranker-v2-m3` cross-encoder reranking
+- `POST /v1/extract` — Bearer-authenticated structured PDF/DOCX/TXT extraction (PyMuPDF/python-docx/Docling/Tesseract)

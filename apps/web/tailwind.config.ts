@@ -51,6 +51,7 @@ const config: Config = {
       },
       fontFamily: {
         sans: ['var(--font-inter)', 'var(--font-devanagari)', 'system-ui', 'sans-serif'],
+        serif: ['var(--font-serif)', 'Newsreader', 'Georgia', 'serif'],
       },
     },
   },

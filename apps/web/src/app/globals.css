@@ -4,6 +4,7 @@
 
 :root {
   --font-inter: 'Inter';
+  --font-serif: 'Newsreader';
   --font-devanagari: 'Noto Sans Devanagari';
   --background: 60 14% 96.5%;
   --foreground: 0 0% 6.7%;
@@ -83,8 +84,8 @@ textarea {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: clamp(18px, 2.6vw, 40px);
-  padding-top: 36px;
+  gap: clamp(14px, 2vw, 30px);
+  padding-top: 32px;
   padding-left: 20px;
   padding-right: 20px;
   font-size: 13.5px;
@@ -94,24 +95,26 @@ textarea {
   display: inline-flex;
   align-items: center;
   gap: 8px;
-  margin-right: 10px;
+  margin-right: 6px;
   font-weight: 600;
   font-size: 15px;
   letter-spacing: -0.01em;
   color: var(--ink);
   text-decoration: none;
+  white-space: nowrap;
 }
 
 .hero-nav-links {
   display: flex;
   align-items: center;
-  gap: clamp(18px, 2.6vw, 40px);
+  gap: clamp(14px, 1.9vw, 28px);
 }
 
 .hero-nav-link {
   color: #3a3a3a;
   text-decoration: none;
   font-weight: 400;
+  white-space: nowrap;
   transition: color 0.2s ease;
 }
 
@@ -123,8 +126,43 @@ textarea {
 .hero-nav-actions {
   display: inline-flex;
   align-items: center;
+  gap: 8px;
+  margin-left: 6px;
+}
+
+.hero-portal-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  background-color: rgba(255, 255, 255, 0.88);
+  color: var(--ink);
+  border: 1px solid #d8d8d0;
+  padding: 8px 14px;
+  border-radius: 999px;
+  font-weight: 500;
+  font-size: 12.5px;
+  line-height: 1.2;
+  white-space: nowrap;
+  text-decoration: none;
+  backdrop-filter: blur(6px);
+  transition: transform 0.22s ease, border-color 0.2s ease, background-color 0.2s ease;
+}
+
+.hero-portal-pill:hover,
+.hero-portal-pill:focus-visible {
+  transform: translateY(-1px);
+  border-color: var(--ink);
+  background-color: #ffffff;
+}
+
+.hero-portal-row {
+  margin-top: 16px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
   gap: 10px;
-  margin-left: 10px;
 }
 
 .hero-lang-btn {
@@ -305,6 +343,17 @@ button:focus-visible {
   outline-offset: 2px;
 }
 
+/* Responsive <= 1040px: hide mid nav links so portal buttons stay clean on one row */
+@media (max-width: 1040px) {
+  .hero-nav {
+    justify-content: space-between;
+  }
+
+  .hero-nav-links {
+    display: none;
+  }
+}
+
 /* Responsive <= 760px */
 @media (max-width: 760px) {
   .hero-nav {
@@ -317,7 +366,8 @@ button:focus-visible {
     margin-right: 0;
   }
 
-  .hero-nav-links {
+  .hero-nav-links,
+  .hero-nav-portal-desktop {
     display: none;
   }
 
@@ -326,7 +376,7 @@ button:focus-visible {
   }
 
   .hero-copy {
-    top: 20%;
+    top: 19%;
   }
 
   .hero-logos {

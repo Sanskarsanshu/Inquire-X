@@ -2,11 +2,14 @@ import {
   BadRequestException,
   ConflictException,
   ForbiddenException,
+  HttpException,
+  HttpStatus,
   Injectable,
   UnauthorizedException,
 } from '@nestjs/common';
 import crypto from 'node:crypto';
 import jwt from 'jsonwebtoken';
+import QRCode from 'qrcode';
 import { AuditService } from '../audit/audit.module';
 import {
   base64Url,
@@ -15,14 +18,22 @@ import {
   encryptSecret,
   generateBase32Secret,
   generateOpaqueToken,
+  generateTotpCode,
   hashPassword,
   sha256Hex,
+  timingSafeEqualStr,
   verifyPassword,
-  verifyTotpCode,
 } from '../common/crypto.util';
 import { EmailService } from '../common/email.module';
+import { ApiUsageService } from '../telemetry/api-usage.module';
 import { PrismaService } from '../prisma/prisma.module';
-import type { LoginDto, RegisterDto, ResetPasswordDto, VerifyAdminMfaDto } from './auth.dto';
+import type {
+  ChangePasswordDto,
+  LoginDto,
+  RegisterDto,
+  ResetPasswordDto,
+  VerifyAdminMfaDto,
+} from './auth.dto';
 
 export interface SessionBundle {
   accessToken: string;
@@ -61,11 +72,84 @@ interface MfaChallengePayload {
 
 @Injectable()
 export class AuthService {
+  private readonly failedAttempts = new Map<string, { count: number; firstAt: number; lockedUntil: number }>();
+  private readonly lastUsedTotpStep = new Map<string, number>();
+
+  private static readonly MAX_FAILED_ATTEMPTS = 5;
+  private static readonly ATTEMPT_WINDOW_MS = 15 * 60 * 1000;
+  private static readonly LOCKOUT_MS = 15 * 60 * 1000;
+
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly email: EmailService,
+    private readonly apiUsage: ApiUsageService,
   ) {}
+
+  private checkLockout(key: string): void {
+    const entry = this.failedAttempts.get(key);
+    if (!entry) return;
+    const now = Date.now();
+    if (entry.lockedUntil > now) {
+      const minsLeft = Math.max(1, Math.ceil((entry.lockedUntil - now) / 60_000));
+      throw new HttpException(
+        {
+          code: 'ACCOUNT_LOCKED',
+          message: `Too many failed sign-in attempts. Try again in ${minsLeft} minute${minsLeft > 1 ? 's' : ''}.`,
+        },
+        HttpStatus.TOO_MANY_REQUESTS,
+      );
+    }
+    if (now - entry.firstAt > AuthService.ATTEMPT_WINDOW_MS) {
+      this.failedAttempts.delete(key);
+    }
+  }
+
+  private recordFailure(key: string): boolean {
+    const now = Date.now();
+    const prev = this.failedAttempts.get(key);
+    if (!prev || now - prev.firstAt > AuthService.ATTEMPT_WINDOW_MS) {
+      this.failedAttempts.set(key, { count: 1, firstAt: now, lockedUntil: 0 });
+      return false;
+    }
+    const nextCount = prev.count + 1;
+    const lockedUntil = nextCount >= AuthService.MAX_FAILED_ATTEMPTS ? now + AuthService.LOCKOUT_MS : 0;
+    this.failedAttempts.set(key, { count: nextCount, firstAt: prev.firstAt, lockedUntil });
+    return lockedUntil > 0;
+  }
+
+  private clearFailures(key: string): void {
+    this.failedAttempts.delete(key);
+  }
+
+  /** RFC 6238 TOTP check with single-use step replay prevention */
+  private verifyAndConsumeTotp(userId: string, base32Secret: string, inputCode: string): boolean {
+    const trimmed = inputCode.trim();
+    if (!/^\d{6}$/.test(trimmed)) return false;
+    const baseStep = Math.floor(Date.now() / 1000 / 30);
+    const lastStep = this.lastUsedTotpStep.get(userId) ?? -Infinity;
+
+    for (let offset = -1; offset <= 1; offset++) {
+      const candidateStep = baseStep + offset;
+      if (candidateStep <= lastStep) continue;
+      const expected = generateTotpCode(base32Secret, offset);
+      if (timingSafeEqualStr(expected, trimmed)) {
+        this.lastUsedTotpStep.set(userId, candidateStep);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  extractOAuthPortalFromState(stateCookie: string | undefined): 'user' | 'advocate' {
+    if (!stateCookie) return 'user';
+    try {
+      const decoded = jwt.verify(stateCookie, this.accessSecret()) as { portal?: string };
+      return decoded.portal === 'advocate' ? 'advocate' : 'user';
+    } catch {
+      return 'user';
+    }
+  }
 
   private accessSecret(): string {
     const s = process.env.JWT_ACCESS_SECRET;
@@ -242,6 +326,7 @@ export class AuthService {
           data: {
             userId: user.id,
             publicDisplayName: dto.fullName.trim(),
+            officeCity: dto.officeCity?.trim() || null,
             profileStatus: 'DRAFT',
             verificationStatus: 'NOT_SUBMITTED',
           },
@@ -298,9 +383,13 @@ export class AuthService {
         challengeToken: string;
         totpSecret?: string;
         otpauthUri?: string;
+        qrCodeDataUrl?: string;
       }
   > {
     const email = dto.email.trim().toLowerCase();
+    const lockKey = `login:${email}`;
+    this.checkLockout(lockKey);
+
     const user = await this.prisma.user.findUnique({
       where: { email },
       include: {
@@ -313,13 +402,14 @@ export class AuthService {
 
     const valid = await verifyPassword(user?.passwordHash ?? null, dto.password);
     if (!user || !valid) {
+      const lockedNow = this.recordFailure(lockKey);
       await this.audit.record({
         actorUserId: user?.id ?? null,
         actorRoleSnapshot: 'ANONYMOUS',
-        action: 'LOGIN_FAILED',
+        action: lockedNow ? 'LOGIN_LOCKED_OUT' : 'LOGIN_FAILED',
         resourceType: 'AUTH_SESSION',
         outcome: 'DENIED',
-        reasonCode: 'INVALID_CREDENTIALS',
+        reasonCode: lockedNow ? 'TOO_MANY_FAILED_ATTEMPTS' : 'INVALID_CREDENTIALS',
         requestId: meta.requestId,
         ip: meta.ip,
         userAgent: meta.userAgent,
@@ -330,45 +420,91 @@ export class AuthService {
       });
     }
 
-    if (user.accountStatus === 'SUSPENDED' || user.accountStatus === 'DEACTIVATED') {
+    if (
+      user.accountStatus === 'SUSPENDED' ||
+      user.accountStatus === 'DEACTIVATED' ||
+      user.accountStatus === 'DELETION_PENDING'
+    ) {
       throw new ForbiddenException({
-        code: user.accountStatus === 'SUSPENDED' ? 'ACCOUNT_SUSPENDED' : 'ACCOUNT_DEACTIVATED',
-        message: 'This account is currently inactive. Contact support if needed.',
+        code:
+          user.accountStatus === 'SUSPENDED'
+            ? 'ACCOUNT_SUSPENDED'
+            : user.accountStatus === 'DELETION_PENDING'
+              ? 'ACCOUNT_DELETED'
+              : 'ACCOUNT_DEACTIVATED',
+        message:
+          user.accountStatus === 'DELETION_PENDING'
+            ? 'This account has been permanently deleted.'
+            : 'This account is currently inactive. Contact support if needed.',
       });
     }
 
     const roles = user.roleAssignments.map((ra) => ra.role.code);
+    const portal = dto.portal ?? 'user';
 
-    // Enforce portal boundary
-    if (dto.portal === 'admin' && !roles.includes('ADMIN')) {
+    // STRICT 3-PORTAL BOUNDARY + SINGLE-ADMIN INVARIANT
+    const configuredSingleAdmin = process.env.INITIAL_ADMIN_EMAIL?.trim().toLowerCase();
+    if (roles.includes('ADMIN') && portal !== 'admin') {
       await this.audit.record({
         actorUserId: user.id,
-        actorRoleSnapshot: roles[0] ?? 'USER',
-        action: 'ADMIN_LOGIN_DENIED',
-        resourceType: 'ADMIN_CONSOLE',
+        actorRoleSnapshot: 'ADMIN',
+        action: 'ADMIN_WRONG_PORTAL_BLOCKED',
+        resourceType: 'AUTH_SESSION',
         outcome: 'DENIED',
-        reasonCode: 'ROLE_NOT_ALLOWED',
+        reasonCode: 'ADMIN_PORTAL_REQUIRED',
         requestId: meta.requestId,
         ip: meta.ip,
         userAgent: meta.userAgent,
       });
       throw new ForbiddenException({
-        code: 'ROLE_NOT_ALLOWED',
-        message: 'This account does not have administrator privileges.',
+        code: 'ADMIN_PORTAL_REQUIRED',
+        message: 'Administrator accounts must sign in through the dedicated Admin Console.',
       });
     }
 
-    if (dto.portal === 'advocate' && !roles.includes('ADVOCATE')) {
+    if (portal === 'admin') {
+      const isAuthorizedSingleAdmin =
+        roles.includes('ADMIN') &&
+        (!configuredSingleAdmin || user.email.toLowerCase() === configuredSingleAdmin);
+
+      if (!isAuthorizedSingleAdmin) {
+        await this.audit.record({
+          actorUserId: user.id,
+          actorRoleSnapshot: roles[0] ?? 'USER',
+          action: 'ADMIN_LOGIN_DENIED',
+          resourceType: 'ADMIN_CONSOLE',
+          outcome: 'DENIED',
+          reasonCode: 'ROLE_NOT_ALLOWED',
+          requestId: meta.requestId,
+          ip: meta.ip,
+          userAgent: meta.userAgent,
+        });
+        throw new ForbiddenException({
+          code: 'ROLE_NOT_ALLOWED',
+          message:
+            'Access restricted: only the single authorized platform Administrator can sign in here.',
+        });
+      }
+    }
+
+    if (portal === 'advocate' && !roles.includes('ADVOCATE')) {
       throw new ForbiddenException({
         code: 'ROLE_NOT_ALLOWED',
-        message: 'This account is not registered as an Advocate. Use the User sign-in or apply as an Advocate.',
+        message:
+          'This account is not registered as an Advocate. Switch to the Apply tab to create an Advocate account.',
       });
     }
 
-    // Mandatory MFA enforcement for ADMIN accounts
+    // Mandatory MFA enforcement for the single ADMIN account
     if (roles.includes('ADMIN')) {
       if (!user.mfaEnabled || !user.mfaSecretEncrypted) {
         const pendingSecret = generateBase32Secret(20);
+        const otpauthUri = buildTotpOtpAuthUri(user.email, pendingSecret);
+        const qrCodeDataUrl = await QRCode.toDataURL(otpauthUri, {
+          width: 220,
+          margin: 1,
+          color: { dark: '#101c2c', light: '#ffffff' },
+        });
         const challengeToken = jwt.sign(
           { sub: user.id, typ: 'admin_mfa_challenge', pendingSecret } satisfies MfaChallengePayload,
           this.accessSecret(),
@@ -379,7 +515,8 @@ export class AuthService {
           mfaEnrollmentRequired: true,
           challengeToken,
           totpSecret: pendingSecret,
-          otpauthUri: buildTotpOtpAuthUri(user.email, pendingSecret),
+          otpauthUri,
+          qrCodeDataUrl,
         };
       }
 
@@ -397,7 +534,8 @@ export class AuthService {
         };
       }
 
-      if (!verifyTotpCode(decryptedSecret, dto.mfaCode)) {
+      if (!this.verifyAndConsumeTotp(user.id, decryptedSecret, dto.mfaCode)) {
+        this.recordFailure(lockKey);
         await this.audit.record({
           actorUserId: user.id,
           actorRoleSnapshot: 'ADMIN',
@@ -411,10 +549,12 @@ export class AuthService {
         });
         throw new UnauthorizedException({
           code: 'INVALID_MFA_CODE',
-          message: 'Invalid 6-digit authenticator code.',
+          message: 'Invalid or already-used 6-digit authenticator code.',
         });
       }
     }
+
+    this.clearFailures(lockKey);
 
     await this.prisma.user.update({
       where: { id: user.id },
@@ -427,7 +567,7 @@ export class AuthService {
     await this.audit.record({
       actorUserId: user.id,
       actorRoleSnapshot: roles[0] ?? 'USER',
-      action: 'LOGIN_SUCCESS',
+      action: roles.includes('ADMIN') ? 'ADMIN_LOGIN_SUCCESS' : 'LOGIN_SUCCESS',
       resourceType: 'AUTH_SESSION',
       resourceId: session.sessionId,
       outcome: 'SUCCESS',
@@ -468,13 +608,17 @@ export class AuthService {
       });
     }
 
+    const mfaLockKey = `mfa:${user.id}`;
+    this.checkLockout(mfaLockKey);
+
     const secretToCheck = payload.pendingSecret
       ? payload.pendingSecret
       : user.mfaSecretEncrypted
         ? decryptSecret(user.mfaSecretEncrypted, this.mfaKey())
         : null;
 
-    if (!secretToCheck || !verifyTotpCode(secretToCheck, dto.code)) {
+    if (!secretToCheck || !this.verifyAndConsumeTotp(user.id, secretToCheck, dto.code)) {
+      this.recordFailure(mfaLockKey);
       await this.audit.record({
         actorUserId: user.id,
         actorRoleSnapshot: 'ADMIN',
@@ -488,9 +632,12 @@ export class AuthService {
       });
       throw new UnauthorizedException({
         code: 'INVALID_MFA_CODE',
-        message: 'Invalid 6-digit authenticator code.',
+        message: 'Invalid or already-used 6-digit authenticator code.',
       });
     }
+
+    this.clearFailures(mfaLockKey);
+    this.clearFailures(`login:${user.email.toLowerCase()}`);
 
     if (payload.pendingSecret) {
       await this.prisma.user.update({
@@ -594,7 +741,8 @@ export class AuthService {
 
     if (
       existing.user.accountStatus === 'SUSPENDED' ||
-      existing.user.accountStatus === 'DEACTIVATED'
+      existing.user.accountStatus === 'DEACTIVATED' ||
+      existing.user.accountStatus === 'DELETION_PENDING'
     ) {
       await this.prisma.userSession.update({
         where: { id: existing.id },
@@ -685,11 +833,33 @@ export class AuthService {
     const email = rawEmail.trim().toLowerCase();
     const user = await this.prisma.user.findUnique({
       where: { email },
-      select: { id: true, displayName: true, accountStatus: true },
+      include: {
+        roleAssignments: {
+          where: { revokedAt: null },
+          include: { role: true },
+        },
+      },
     });
 
-    // Always return generic success to prevent account enumeration
+    // Always return generic success to prevent account enumeration.
+    // Never issue self-service email password resets for the single ADMIN account.
     if (!user || user.accountStatus !== 'ACTIVE') return;
+    const isAdmin = user.roleAssignments.some((ra) => ra.role.code === 'ADMIN');
+    if (isAdmin) {
+      await this.audit.record({
+        actorUserId: user.id,
+        actorRoleSnapshot: 'ADMIN',
+        action: 'ADMIN_PASSWORD_RESET_BLOCKED',
+        resourceType: 'USER',
+        resourceId: user.id,
+        outcome: 'DENIED',
+        reasonCode: 'ADMIN_SELF_RESET_DISABLED',
+        requestId: meta.requestId,
+        ip: meta.ip,
+        userAgent: meta.userAgent,
+      });
+      return;
+    }
 
     const rawResetToken = generateOpaqueToken(32);
     await this.prisma.passwordResetToken.create({
@@ -765,6 +935,157 @@ export class AuthService {
     });
   }
 
+  async changePassword(
+    userId: string,
+    currentSessionId: string,
+    dto: ChangePasswordDto,
+    meta: RequestContextMeta,
+  ): Promise<{ revokedOtherSessions: number }> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      include: {
+        roleAssignments: { where: { revokedAt: null }, include: { role: true } },
+      },
+    });
+    if (!user || user.accountStatus !== 'ACTIVE') {
+      throw new UnauthorizedException({
+        code: 'AUTHENTICATION_REQUIRED',
+        message: 'Account is not active.',
+      });
+    }
+
+    const ok = await verifyPassword(user.passwordHash, dto.currentPassword);
+    if (!ok) {
+      throw new UnauthorizedException({
+        code: 'INVALID_CREDENTIALS',
+        message: 'Current password is incorrect.',
+      });
+    }
+
+    if (dto.currentPassword === dto.newPassword) {
+      throw new BadRequestException({
+        code: 'VALIDATION_ERROR',
+        message: 'New password must be different from your current password.',
+      });
+    }
+
+    const nextHash = await hashPassword(dto.newPassword);
+    const [, revoked] = await this.prisma.$transaction([
+      this.prisma.user.update({
+        where: { id: userId },
+        data: { passwordHash: nextHash },
+      }),
+      this.prisma.userSession.updateMany({
+        where: {
+          userId,
+          id: { not: currentSessionId },
+          revokedAt: null,
+        },
+        data: { revokedAt: new Date() },
+      }),
+    ]);
+
+    const primaryRole = user.roleAssignments[0]?.role.code ?? 'USER';
+    await this.audit.record({
+      actorUserId: userId,
+      actorRoleSnapshot: primaryRole,
+      action: 'PASSWORD_CHANGED',
+      resourceType: 'USER',
+      resourceId: userId,
+      outcome: 'SUCCESS',
+      requestId: meta.requestId,
+      ip: meta.ip,
+      userAgent: meta.userAgent,
+    });
+
+    return { revokedOtherSessions: revoked.count };
+  }
+
+  async resendVerificationEmail(
+    userId: string,
+    meta: RequestContextMeta,
+  ): Promise<{ sent: boolean; alreadyVerified: boolean }> {
+    const user = await this.prisma.user.findUnique({
+      where: { id: userId },
+      select: { id: true, email: true, displayName: true, emailVerifiedAt: true },
+    });
+    if (!user) {
+      throw new UnauthorizedException({
+        code: 'AUTHENTICATION_REQUIRED',
+        message: 'Account not found.',
+      });
+    }
+    if (user.emailVerifiedAt) {
+      return { sent: false, alreadyVerified: true };
+    }
+
+    await this.prisma.emailVerificationToken.updateMany({
+      where: { userId, usedAt: null },
+      data: { usedAt: new Date() },
+    });
+
+    const rawVerifyToken = generateOpaqueToken(32);
+    await this.prisma.emailVerificationToken.create({
+      data: {
+        userId,
+        tokenHash: sha256Hex(rawVerifyToken),
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000),
+      },
+    });
+
+    const webUrl = process.env.WEB_URL || 'http://localhost:3000';
+    const verifyUrl = `${webUrl}/auth/verify-email?token=${rawVerifyToken}`;
+    const emailRes = await this.email.sendTransactionalEmail({
+      to: user.email,
+      subject: 'Verify your Inquire-X email address',
+      html: `<p>Hello ${user.displayName},</p><p>Click the link below to verify your Inquire-X email address (valid for 24 hours):</p><p><a href="${verifyUrl}">Verify Email Address</a></p>`,
+    });
+
+    await this.audit.record({
+      actorUserId: userId,
+      actorRoleSnapshot: 'ADVOCATE',
+      action: 'EMAIL_VERIFICATION_RESENT',
+      resourceType: 'USER',
+      resourceId: userId,
+      outcome: 'SUCCESS',
+      requestId: meta.requestId,
+      ip: meta.ip,
+      userAgent: meta.userAgent,
+    });
+
+    return { sent: emailRes.sent, alreadyVerified: false };
+  }
+
+  async revokeOtherSessions(
+    userId: string,
+    currentSessionId: string,
+    roleSnapshot: string,
+    meta: RequestContextMeta,
+  ): Promise<{ revokedCount: number }> {
+    const res = await this.prisma.userSession.updateMany({
+      where: {
+        userId,
+        id: { not: currentSessionId },
+        revokedAt: null,
+      },
+      data: { revokedAt: new Date() },
+    });
+
+    await this.audit.record({
+      actorUserId: userId,
+      actorRoleSnapshot: roleSnapshot,
+      action: 'OTHER_SESSIONS_REVOKED',
+      resourceType: 'AUTH_SESSION',
+      resourceId: currentSessionId,
+      outcome: 'SUCCESS',
+      requestId: meta.requestId,
+      ip: meta.ip,
+      userAgent: meta.userAgent,
+    });
+
+    return { revokedCount: res.count };
+  }
+
   /** Google OAuth 2.0 with PKCE (S256) + signed state cookie */
   buildGoogleAuthUrl(portal: 'user' | 'advocate'): { url: string; stateCookieValue: string } {
     const clientId = process.env.GOOGLE_CLIENT_ID;
@@ -837,6 +1158,7 @@ export class AuthService {
       });
     }
 
+    const oauthStartMs = Date.now();
     const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
@@ -848,6 +1170,19 @@ export class AuthService {
         grant_type: 'authorization_code',
         code_verifier: stored.codeVerifier,
       }),
+    });
+
+    this.apiUsage.record({
+      provider: 'GOOGLE_OAUTH',
+      service: 'oauth_token',
+      envKeyName: 'GOOGLE_CLIENT_SECRET',
+      model: 'oauth2-pkce',
+      statusCode: tokenRes.status,
+      success: tokenRes.ok,
+      latencyMs: Date.now() - oauthStartMs,
+      inputUnits: 1,
+      unitType: 'logins',
+      errorCode: tokenRes.ok ? null : `HTTP_${tokenRes.status}`,
     });
 
     if (!tokenRes.ok) {
@@ -906,7 +1241,8 @@ export class AuthService {
     if (existingIdentity) {
       if (
         existingIdentity.user.accountStatus === 'SUSPENDED' ||
-        existingIdentity.user.accountStatus === 'DEACTIVATED'
+        existingIdentity.user.accountStatus === 'DEACTIVATED' ||
+        existingIdentity.user.accountStatus === 'DELETION_PENDING'
       ) {
         throw new ForbiddenException({
           code: 'ACCOUNT_SUSPENDED',
@@ -928,7 +1264,8 @@ export class AuthService {
       if (existingUser) {
         if (
           existingUser.accountStatus === 'SUSPENDED' ||
-          existingUser.accountStatus === 'DEACTIVATED'
+          existingUser.accountStatus === 'DEACTIVATED' ||
+          existingUser.accountStatus === 'DELETION_PENDING'
         ) {
           throw new ForbiddenException({
             code: 'ACCOUNT_SUSPENDED',
@@ -1008,6 +1345,38 @@ export class AuthService {
 
         userId = created.id;
       }
+    }
+
+    const existingSummary = await this.loadUserSummary(userId);
+
+    // Block ADMIN accounts from bypassing MFA via Google OAuth
+    if (existingSummary.roles.includes('ADMIN')) {
+      throw new ForbiddenException({
+        code: 'ADMIN_OAUTH_FORBIDDEN',
+        message: 'Administrator accounts must sign in with email, password, and MFA at /admin/login.',
+      });
+    }
+
+    // Allow any existing non-admin User signing in via /advocate/login to onboard as an Advocate
+    if (stored.portal === 'advocate' && !existingSummary.roles.includes('ADVOCATE')) {
+      const advocateRole = await this.ensureRole('ADVOCATE');
+      await this.prisma.$transaction(async (tx) => {
+        await tx.userRoleAssignment.upsert({
+          where: { userId_roleId: { userId, roleId: advocateRole.id } },
+          update: { revokedAt: null },
+          create: { userId, roleId: advocateRole.id },
+        });
+        await tx.advocateProfile.upsert({
+          where: { userId },
+          update: {},
+          create: {
+            userId,
+            publicDisplayName: existingSummary.displayName,
+            profileStatus: 'DRAFT',
+            verificationStatus: 'NOT_SUBMITTED',
+          },
+        });
+      });
     }
 
     const session = await this.issueSession(userId, meta);

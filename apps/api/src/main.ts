@@ -21,6 +21,10 @@ async function bootstrap() {
 
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { bodyParser: false });
 
+  if (process.env.NODE_ENV === 'production' || process.env.TRUST_PROXY === '1') {
+    app.set('trust proxy', 1);
+  }
+
   app.use(helmet());
   app.useBodyParser('json', { limit: '2mb' });
   app.useBodyParser('urlencoded', { extended: true, limit: '2mb' });
@@ -56,11 +60,11 @@ async function bootstrap() {
 
   app.useGlobalFilters(new ApiExceptionFilter());
 
-  const port = Number(process.env.API_PORT || 4000);
-  await app.listen(port);
+  const port = Number(process.env.PORT || process.env.API_PORT || 4000);
+  await app.listen(port, '0.0.0.0');
   const realtime = app.get(RealtimeService);
   realtime.attach(app.getHttpServer());
-  logger.log(`Inquire-X API + Socket.IO listening on http://localhost:${port}/api/v1`);
+  logger.log(`Inquire-X API + Socket.IO listening on http://0.0.0.0:${port}/api/v1`);
 }
 
 bootstrap().catch((err) => {

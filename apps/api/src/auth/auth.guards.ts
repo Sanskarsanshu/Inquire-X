@@ -182,6 +182,23 @@ export class RbacGuard implements CanActivate {
           message: 'Your role is not permitted to perform this action.',
         });
       }
+
+      // Defense-in-depth for ADMIN endpoints: enforce single-Admin email & active MFA
+      if (requiredRoles.includes('ADMIN') && principal.roles.includes('ADMIN')) {
+        const singleAdminEmail = process.env.INITIAL_ADMIN_EMAIL?.trim().toLowerCase();
+        if (singleAdminEmail && principal.email.toLowerCase() !== singleAdminEmail) {
+          throw new ForbiddenException({
+            code: 'ROLE_NOT_ALLOWED',
+            message: 'Access restricted to the single authorized Administrator.',
+          });
+        }
+        if (!principal.mfaEnabled) {
+          throw new ForbiddenException({
+            code: 'MFA_REQUIRED',
+            message: 'Administrator multi-factor authentication is required.',
+          });
+        }
+      }
     }
 
     const requiredPerms = this.reflector.getAllAndOverride<string[]>(PERMS_KEY, [

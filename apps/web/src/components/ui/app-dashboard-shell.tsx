@@ -81,6 +81,7 @@ export interface AppDashboardShellProps {
   sidebarFooterCard?: ReactNode;
   onSignOut?: () => void;
   onAccountClick?: () => void;
+  onOpenSettings?: () => void;
   onOpenAppearance?: () => void;
   onOpenHelp?: () => void;
   lang?: AppLang;
@@ -112,6 +113,7 @@ export function AppDashboardShell({
   sidebarFooterCard,
   onSignOut,
   onAccountClick,
+  onOpenSettings,
   onOpenAppearance,
   onOpenHelp,
   lang = "en",
@@ -139,9 +141,17 @@ export function AppDashboardShell({
     allNavItems.find((i) => i.id === activeId)?.label ??
     (activeId === "assistant"
       ? t.nav.assistant
-      : activeId === "settings"
-        ? t.nav.settings
-        : t.workspacePlan);
+      : activeId === "appearance"
+        ? t.sidebar.appearancePalette
+        : activeId === "profile"
+          ? t.sidebar.profile
+          : activeId === "verification"
+            ? lang === "hi"
+              ? "सत्यापन और प्रोफ़ाइल"
+              : "Verification & Profile"
+            : activeId === "settings"
+              ? t.nav.settings
+              : t.workspacePlan);
 
   useEffect(() => {
     if (!accountMenuOpen) return;
@@ -465,34 +475,35 @@ export function AppDashboardShell({
               )}
 
               {onAccountClick && (
-                <>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setAccountMenuOpen(false);
-                      setDrawerOpen(false);
-                      onAccountClick();
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left text-[13px] text-[color:var(--bjork-text)] hover:bg-[var(--bjork-surface-hover)]"
-                  >
-                    <UserIcon className="size-4 text-[color:var(--bjork-text-muted)]" />
-                    <span>{t.sidebar.profile}</span>
-                  </button>
-                  <button
-                    type="button"
-                    role="menuitem"
-                    onClick={() => {
-                      setAccountMenuOpen(false);
-                      setDrawerOpen(false);
-                      onAccountClick();
-                    }}
-                    className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left text-[13px] text-[color:var(--bjork-text)] hover:bg-[var(--bjork-surface-hover)]"
-                  >
-                    <Settings className="size-4 text-[color:var(--bjork-text-muted)]" />
-                    <span>{t.sidebar.settings}</span>
-                  </button>
-                </>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    setDrawerOpen(false);
+                    onAccountClick();
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left text-[13px] text-[color:var(--bjork-text)] hover:bg-[var(--bjork-surface-hover)]"
+                >
+                  <UserIcon className="size-4 text-[color:var(--bjork-text-muted)]" />
+                  <span>{t.sidebar.profile}</span>
+                </button>
+              )}
+
+              {(onOpenSettings || onAccountClick) && (
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    setAccountMenuOpen(false);
+                    setDrawerOpen(false);
+                    (onOpenSettings ?? onAccountClick)?.();
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[9px] px-2.5 py-2 text-left text-[13px] text-[color:var(--bjork-text)] hover:bg-[var(--bjork-surface-hover)]"
+                >
+                  <Settings className="size-4 text-[color:var(--bjork-text-muted)]" />
+                  <span>{t.sidebar.settings}</span>
+                </button>
               )}
 
               {onOpenHelp && (

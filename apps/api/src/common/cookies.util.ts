@@ -5,12 +5,42 @@ export const REFRESH_COOKIE = 'inquirex_refresh';
 export const CSRF_COOKIE = 'inquirex_csrf';
 export const OAUTH_STATE_COOKIE = 'inquirex_oauth_state';
 
+function resolveSameSite(): 'lax' | 'none' | 'strict' {
+  const configured = (process.env.COOKIE_SAME_SITE || '').trim().toLowerCase();
+  if (configured === 'none' || configured === 'lax' || configured === 'strict') {
+    return configured;
+  }
+  const isProd = process.env.NODE_ENV === 'production';
+  if (!isProd) return 'lax';
+
+  // Auto-detect cross-site Vercel <-> Render deployments when WEB_URL and API_URL differ
+  const webUrl = (process.env.WEB_URL || '').split(',')[0]?.trim();
+  const apiUrl = (process.env.API_URL || '').trim();
+  if (webUrl && apiUrl) {
+    try {
+      const webHost = new URL(webUrl).hostname;
+      const apiHost = new URL(apiUrl).hostname;
+      const rootOf = (h: string) => h.split('.').slice(-2).join('.');
+      if (rootOf(webHost) !== rootOf(apiHost)) {
+        return 'none';
+      }
+    } catch {
+      // fall through
+    }
+  }
+  return 'lax';
+}
+
 function baseOptions(): CookieOptions {
   const isProd = process.env.NODE_ENV === 'production';
+  const sameSite = resolveSameSite();
+  const secure = sameSite === 'none' ? true : isProd;
+  const domain = (process.env.COOKIE_DOMAIN || '').trim() || undefined;
   return {
-    secure: isProd,
-    sameSite: 'lax',
+    secure,
+    sameSite,
     path: '/',
+    ...(domain ? { domain } : {}),
   };
 }
 

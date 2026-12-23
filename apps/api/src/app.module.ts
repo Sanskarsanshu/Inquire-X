@@ -3,6 +3,7 @@ import { ConfigModule } from '@nestjs/config';
 import { APP_GUARD } from '@nestjs/core';
 import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { AdvocatesModule } from './advocates/advocates.module';
+import { AiProvidersModule } from './ai-providers/ai-providers.module';
 import { AuditModule } from './audit/audit.module';
 import { AuthModule } from './auth/auth.module';
 import { CallsModule } from './calls/calls.module';
@@ -12,6 +13,7 @@ import { HealthModule } from './health/health.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { RagModule } from './rag/rag.module';
 import { RealtimeModule } from './realtime/realtime.module';
+import { ApiUsageModule } from './telemetry/api-usage.module';
 import { TtsModule } from './tts/tts.module';
 import { UsersModule } from './users/users.module';
 
@@ -21,6 +23,8 @@ import { UsersModule } from './users/users.module';
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 120 }]),
     PrismaModule,
     AuditModule,
+    ApiUsageModule,
+    AiProvidersModule,
     RealtimeModule,
     EmailModule,
     AuthModule,

@@ -18,6 +18,8 @@ export interface LandingCopy {
     howItWorks: string;
     matters: string;
     legalAid: string;
+    advocateLogin: string;
+    adminLogin: string;
     signIn: string;
     langSwitchLabel: string;
     langSwitchAria: string;
@@ -76,6 +78,8 @@ export interface LandingCopy {
   footer: {
     tagline: string;
     userLinksTitle: string;
+    portalsTitle: string;
+    applyAdvocate: string;
     legalLinksTitle: string;
     privacy: string;
     terms: string;
@@ -94,6 +98,8 @@ export const LANDING_COPY: Record<Lang, LandingCopy> = {
       howItWorks: 'How It Works',
       matters: 'My Matters',
       legalAid: 'Legal Aid',
+      advocateLogin: 'Advocate Login',
+      adminLogin: 'Admin Login',
       signIn: 'Sign In',
       langSwitchLabel: 'हिन्दी',
       langSwitchAria: 'Switch language to Hindi',
@@ -277,6 +283,8 @@ export const LANDING_COPY: Record<Lang, LandingCopy> = {
     footer: {
       tagline: 'Understand Your Rights. Make Informed Decisions.',
       userLinksTitle: 'User Portal',
+      portalsTitle: 'Portals',
+      applyAdvocate: 'Apply as Advocate',
       legalLinksTitle: 'Legal & Privacy',
       privacy: 'Privacy Policy',
       terms: 'Terms of Use',
@@ -293,6 +301,8 @@ export const LANDING_COPY: Record<Lang, LandingCopy> = {
       howItWorks: 'कैसे काम करता है',
       matters: 'मेरे मामले',
       legalAid: 'निःशुल्क सहायता',
+      advocateLogin: 'अधिवक्ता लॉगिन',
+      adminLogin: 'एडमिन लॉगिन',
       signIn: 'साइन इन',
       langSwitchLabel: 'English',
       langSwitchAria: 'Switch language to English',
@@ -476,6 +486,8 @@ export const LANDING_COPY: Record<Lang, LandingCopy> = {
     footer: {
       tagline: 'अपने अधिकारों को समझें। सूचित निर्णय लें।',
       userLinksTitle: 'उपयोगकर्ता पोर्टल',
+      portalsTitle: 'पोर्टल',
+      applyAdvocate: 'अधिवक्ता आवेदन',
       legalLinksTitle: 'कानूनी और गोपनीयता',
       privacy: 'गोपनीयता नीति',
       terms: 'उपयोग की शर्तें',

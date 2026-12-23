@@ -18,6 +18,8 @@ build/
 __pycache__/
 *.pyc
 .venv/
+.hf_cache/
+.pytest_cache/
 venv/
 indexes/
 models/
@@ -27,6 +29,7 @@ uploads/
 storage/
 .private_vault/
 .chat_attachments/
+.advocate_verification_docs/
 tmp/
 
 # Logs & OS

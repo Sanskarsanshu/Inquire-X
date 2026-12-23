@@ -58,6 +58,7 @@ import {
   BjorkPalettePicker,
   BlockButton,
   IconButton,
+  InitialsAvatar,
   type BjorkPalette,
 } from '@/components/ui/app-dashboard-shell-utils/app-block-kit';
 import {
@@ -73,6 +74,7 @@ import { LiveUserMessagesWorkspace } from '@/components/realtime/LiveUserMessage
 import { UserAdvocatesView } from '@/components/user/UserAdvocatesView';
 import { UserAdvocateDetailView } from '@/components/user/UserAdvocateDetailView';
 import { ConversationalVoiceOverlay } from '@/components/user/ConversationalVoiceOverlay';
+import { AccountLifecycleSection } from '@/components/auth/AccountLifecycleSection';
 import { clearAuthGuardCache } from '@/components/auth/AuthGuard';
 import { useVoiceInput } from '@/hooks/useVoiceInput';
 import { useSarvamTts } from '@/hooks/useSarvamTts';
@@ -111,6 +113,8 @@ export type UserPortalView =
   | 'consultations'
   | 'messages'
   | 'saved'
+  | 'appearance'
+  | 'profile'
   | 'settings';
 
 export interface CorbelUserPortalProps {
@@ -203,6 +207,12 @@ export default function CorbelUserPortal({
   const [profileSaving, setProfileSaving] = useState(false);
   const [sessions, setSessions] = useState<SessionInfo[]>([]);
   const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [revokingOthers, setRevokingOthers] = useState(false);
+  const [resendingEmail, setResendingEmail] = useState(false);
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [changingPassword, setChangingPassword] = useState(false);
   const [signingOut, setSigningOut] = useState(false);
   const [outgoingCall, setOutgoingCall] = useState<CallSessionDTO | null>(null);
   const [initialMessageConvId, setInitialMessageConvId] = useState<string | null>(null);
@@ -274,6 +284,8 @@ export default function CorbelUserPortal({
         qView === 'matters' ||
         qView === 'saved' ||
         qView === 'consultations' ||
+        qView === 'appearance' ||
+        qView === 'profile' ||
         qView === 'settings'
       ) {
         setView(qView);
@@ -432,7 +444,7 @@ export default function CorbelUserPortal({
   }, [authUser]);
 
   useEffect(() => {
-    if (view === 'settings' && authUser) {
+    if ((view === 'profile' || view === 'settings') && authUser) {
       void loadSessions();
     }
   }, [view, authUser, loadSessions]);
@@ -975,9 +987,91 @@ export default function CorbelUserPortal({
     try {
       await authApi.revokeSession(sessionId);
       setSessions((prev) => prev.filter((s) => s.id !== sessionId));
-      toast('Session revoked');
+      toast(lang === 'hi' ? 'सत्र रद्द किया गया' : 'Session revoked');
     } catch (err) {
       toast(err instanceof ApiClientError ? err.message : 'Could not revoke session.');
+    }
+  };
+
+  const handleRevokeOtherSessions = async () => {
+    setRevokingOthers(true);
+    try {
+      const res = await authApi.revokeOtherSessions();
+      await loadSessions();
+      toast(
+        res.revokedCount > 0
+          ? lang === 'hi'
+            ? `${res.revokedCount} अन्य सक्रिय सत्र लॉग आउट किए गए`
+            : `Signed out ${res.revokedCount} other active session${res.revokedCount > 1 ? 's' : ''}`
+          : lang === 'hi'
+            ? 'कोई अन्य सक्रिय सत्र नहीं मिला'
+            : 'No other active sessions found',
+      );
+    } catch (err) {
+      toast(err instanceof ApiClientError ? err.message : 'Could not revoke other sessions.');
+    } finally {
+      setRevokingOthers(false);
+    }
+  };
+
+  const handleChangePassword = async (e: FormEvent) => {
+    e.preventDefault();
+    if (newPassword.length < 8) {
+      toast(
+        lang === 'hi'
+          ? 'नया पासवर्ड कम से कम 8 अक्षरों का होना चाहिए।'
+          : 'New password must be at least 8 characters.',
+      );
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      toast(
+        lang === 'hi'
+          ? 'नया पासवर्ड और पुष्टि मेल नहीं खाते।'
+          : 'New password and confirmation do not match.',
+      );
+      return;
+    }
+    setChangingPassword(true);
+    try {
+      const res = await authApi.changePassword({ currentPassword, newPassword });
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+      await loadSessions();
+      toast(
+        lang === 'hi'
+          ? 'पासवर्ड सुरक्षित रूप से अपडेट किया गया।'
+          : `Password updated securely.${res.revokedOtherSessions > 0 ? ` Signed out ${res.revokedOtherSessions} other session(s).` : ''}`,
+      );
+    } catch (err) {
+      toast(err instanceof ApiClientError ? err.message : 'Unable to update password.');
+    } finally {
+      setChangingPassword(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    setResendingEmail(true);
+    try {
+      const res = await authApi.resendVerification();
+      toast(
+        res.alreadyVerified
+          ? lang === 'hi'
+            ? 'आपका ईमेल पहले से सत्यापित है।'
+            : 'Your email is already verified.'
+          : res.sent
+            ? lang === 'hi'
+              ? 'सत्यापन लिंक आपके ईमेल पर भेजा गया।'
+              : 'Verification link sent to your email.'
+            : lang === 'hi'
+              ? 'सत्यापन टोकन तैयार है।'
+              : 'Verification link generated.',
+      );
+    } catch (err) {
+      toast(err instanceof ApiClientError ? err.message : 'Unable to resend verification email.');
+    } finally {
+      setResendingEmail(false);
     }
   };
 
@@ -1426,8 +1520,9 @@ export default function CorbelUserPortal({
         }
         headerRight={headerRight}
         onSignOut={() => void handleSignOut()}
-        onAccountClick={() => navigateToView('settings')}
-        onOpenAppearance={() => navigateToView('settings')}
+        onAccountClick={() => navigateToView('profile')}
+        onOpenSettings={() => navigateToView('settings')}
+        onOpenAppearance={() => navigateToView('appearance')}
         onOpenHelp={() => navigateToView('consultations')}
       >
         <motion.div
@@ -2144,28 +2239,30 @@ export default function CorbelUserPortal({
             </div>
           )}
 
-          {/* ==================== 6. SETTINGS (WITH APPEARANCE / THEME / PALETTE) ==================== */}
-          {view === 'settings' && (
+          {/* ==================== 6A. DEDICATED APPEARANCE & PALETTE PAGE ==================== */}
+          {view === 'appearance' && (
             <div className="flex max-w-4xl flex-col gap-5">
-              <div>
-                <h1 className="text-[24px] font-bold leading-[1.25] tracking-[-0.02em]">
-                  {t.settings.title}
-                </h1>
-                <p className="mt-2 text-[13px] text-[color:var(--bjork-text-muted)]">
-                  {t.settings.subtitle}
-                </p>
-              </div>
-
-              {/* APPEARANCE: THEME + 5 COLOUR PALETTES */}
-              <section className="space-y-5 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-surface)] p-5 shadow-[var(--bjork-shadow-surface)]">
+              <div className="flex flex-wrap items-end justify-between gap-3">
                 <div>
-                  <h2 className="text-[15px] font-semibold">{t.settings.appearance}</h2>
-                  <p className="mt-0.5 text-xs text-[color:var(--bjork-text-muted)]">
+                  <h1 className="text-[24px] font-bold leading-[1.25] tracking-[-0.02em]">
+                    {t.sidebar.appearancePalette}
+                  </h1>
+                  <p className="mt-1.5 text-[13px] text-[color:var(--bjork-text-muted)]">
                     {t.settings.appearanceSub}
                   </p>
                 </div>
+                <div className="flex items-center gap-1.5">
+                  <BlockButton variant="secondary" size="sm" onClick={() => navigateToView('profile')}>
+                    <span>{t.sidebar.profile}</span>
+                  </BlockButton>
+                  <BlockButton variant="secondary" size="sm" onClick={() => navigateToView('settings')}>
+                    <span>{t.sidebar.settings}</span>
+                  </BlockButton>
+                </div>
+              </div>
 
-                <div className="flex flex-wrap items-center justify-between gap-3 border-t border-[color:var(--bjork-border)] pt-4">
+              <section className="space-y-5 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-surface)] p-5 shadow-[var(--bjork-shadow-surface)]">
+                <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <p className="text-[13.5px] font-medium">{t.settings.interfaceLanguage}</p>
                     <p className="text-xs text-[color:var(--bjork-text-muted)]">
@@ -2225,6 +2322,361 @@ export default function CorbelUserPortal({
                   />
                 </div>
               </section>
+
+              {/* Live Surface Preview Card */}
+              <section className="flex flex-wrap items-center justify-between gap-4 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-panel)] p-5 shadow-[var(--bjork-shadow-surface)]">
+                <div className="space-y-1">
+                  <span className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bjork-accent-soft)] px-2.5 py-0.5 font-mono text-[11px] font-semibold uppercase text-[color:var(--blk-accent-ink)]">
+                    {palette} · {theme}
+                  </span>
+                  <h2 className="text-[15px] font-semibold">
+                    {lang === 'hi' ? 'लाइव थीम प्रीव्यू' : 'Live Workspace Preview'}
+                  </h2>
+                  <p className="text-xs text-[color:var(--bjork-text-muted)]">
+                    {lang === 'hi'
+                      ? 'आपकी चुनी हुई थीम और रंग पैलेट पूरे एआई सहायक, अधिवक्ता और संदेश कार्यक्षेत्र में तुरंत लागू होती है।'
+                      : 'Your selected theme and palette apply instantaneously across AI Assistant, Advocates, Messages & Calls, and Matters.'}
+                  </p>
+                </div>
+                <BlockButton size="sm" onClick={() => navigateToView('assistant')}>
+                  <Sparkles size={13.5} />
+                  <span>{lang === 'hi' ? 'एआई सहायक पर जाएँ' : 'Back to AI Assistant'}</span>
+                </BlockButton>
+              </section>
+            </div>
+          )}
+
+          {/* ==================== 6B. DEDICATED PROFILE & ACCOUNT SECURITY PAGE ==================== */}
+          {view === 'profile' && (
+            <div className="flex max-w-4xl flex-col gap-5">
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div>
+                  <h1 className="text-[24px] font-bold leading-[1.25] tracking-[-0.02em]">
+                    {t.sidebar.profile}
+                  </h1>
+                  <p className="mt-1.5 text-[13px] text-[color:var(--bjork-text-muted)]">
+                    {lang === 'hi'
+                      ? 'अपनी खाता पहचान, पासवर्ड और सक्रिय लॉग-इन सत्र प्रबंधित करें।'
+                      : 'Manage your personal identity, password, email verification, and active sessions.'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <BlockButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => navigateToView('appearance')}
+                  >
+                    <span>{t.sidebar.appearancePalette}</span>
+                  </BlockButton>
+                  <BlockButton variant="secondary" size="sm" onClick={() => navigateToView('settings')}>
+                    <span>{t.sidebar.settings}</span>
+                  </BlockButton>
+                </div>
+              </div>
+
+              {/* Account Identity Banner */}
+              <section className="flex flex-wrap items-center justify-between gap-4 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-panel)] p-5 shadow-[var(--bjork-shadow-surface)]">
+                <div className="flex items-center gap-3.5">
+                  <InitialsAvatar name={userName} size={52} />
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="truncate text-[17px] font-semibold">{userName}</h2>
+                      {authUser && (
+                        <span
+                          className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
+                          style={{
+                            background: authUser.emailVerified
+                              ? 'var(--blk-success-soft)'
+                              : 'var(--blk-warning-soft)',
+                            color: authUser.emailVerified
+                              ? 'var(--blk-success)'
+                              : 'var(--blk-warning)',
+                          }}
+                        >
+                          <ShieldCheck size={12} />
+                          {authUser.emailVerified
+                            ? lang === 'hi'
+                              ? 'ईमेल सत्यापित'
+                              : 'Email Verified'
+                            : lang === 'hi'
+                              ? 'ईमेल सत्यापन लंबित'
+                              : 'Email Pending'}
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs text-[color:var(--bjork-text-muted)]">
+                      {userEmail} · {t.workspacePlan}
+                    </p>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {authUser && !authUser.emailVerified && (
+                    <BlockButton
+                      variant="secondary"
+                      size="sm"
+                      disabled={resendingEmail}
+                      onClick={() => void handleResendVerification()}
+                    >
+                      {resendingEmail
+                        ? lang === 'hi'
+                          ? 'भेज रहे हैं…'
+                          : 'Sending…'
+                        : lang === 'hi'
+                          ? 'सत्यापन ईमेल पुनः भेजें'
+                          : 'Resend Verification'}
+                    </BlockButton>
+                  )}
+                  <BlockButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => void handleSignOut()}
+                    disabled={signingOut}
+                  >
+                    <LogOut />
+                    <span>{signingOut ? t.settings.signingOut : t.settings.signOut}</span>
+                  </BlockButton>
+                </div>
+              </section>
+
+              {/* Edit Personal Details */}
+              <section className="space-y-4 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-surface)] p-5 shadow-[var(--bjork-shadow-surface)]">
+                <div>
+                  <h2 className="text-[15px] font-semibold">{t.settings.profileTitle}</h2>
+                  <p className="mt-0.5 text-xs text-[color:var(--bjork-text-muted)]">
+                    {lang === 'hi'
+                      ? 'यह नाम आपके कार्यक्षेत्र और अधिवक्ता बातचीत में दिखाई देता है।'
+                      : 'This display name appears across your workspace and private advocate threads.'}
+                  </p>
+                </div>
+                <form onSubmit={handleSaveProfile} className="space-y-3">
+                  <div className="grid gap-3 sm:grid-cols-2">
+                    <label className="grid gap-1.5">
+                      <span className="text-xs font-medium text-[color:var(--bjork-text-muted)]">
+                        {t.settings.displayName}
+                      </span>
+                      <input
+                        className="cb-input"
+                        value={userName}
+                        onChange={(e) => setUserName(e.target.value)}
+                        required
+                        minLength={2}
+                      />
+                    </label>
+                    <label className="grid gap-1.5">
+                      <span className="text-xs font-medium text-[color:var(--bjork-text-muted)]">
+                        {t.settings.email}
+                      </span>
+                      <input className="cb-input opacity-75" value={userEmail} readOnly />
+                    </label>
+                  </div>
+                  <div className="pt-1">
+                    <BlockButton type="submit" disabled={profileSaving}>
+                      {profileSaving ? t.settings.saving : t.settings.saveProfile}
+                    </BlockButton>
+                  </div>
+                </form>
+              </section>
+
+              {/* Update Password */}
+              {authUser && (
+                <section className="space-y-4 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-surface)] p-5 shadow-[var(--bjork-shadow-surface)]">
+                  <div>
+                    <h2 className="text-[15px] font-semibold">
+                      {lang === 'hi' ? 'पासवर्ड और खाता सुरक्षा' : 'Password & Security'}
+                    </h2>
+                    <p className="mt-0.5 text-xs text-[color:var(--bjork-text-muted)]">
+                      {lang === 'hi'
+                        ? 'पासवर्ड बदलने पर अन्य सभी डिवाइस के सत्र सुरक्षित रूप से लॉग आउट हो जाते हैं।'
+                        : 'Updating your password automatically revokes other active browser sessions.'}
+                    </p>
+                  </div>
+                  <form onSubmit={handleChangePassword} className="space-y-3">
+                    <div className="grid gap-3 sm:grid-cols-3">
+                      <label className="grid gap-1.5">
+                        <span className="text-xs font-medium text-[color:var(--bjork-text-muted)]">
+                          {lang === 'hi' ? 'वर्तमान पासवर्ड' : 'Current Password'}
+                        </span>
+                        <input
+                          type="password"
+                          className="cb-input"
+                          value={currentPassword}
+                          onChange={(e) => setCurrentPassword(e.target.value)}
+                          required
+                        />
+                      </label>
+                      <label className="grid gap-1.5">
+                        <span className="text-xs font-medium text-[color:var(--bjork-text-muted)]">
+                          {lang === 'hi' ? 'नया पासवर्ड' : 'New Password'}
+                        </span>
+                        <input
+                          type="password"
+                          className="cb-input"
+                          value={newPassword}
+                          onChange={(e) => setNewPassword(e.target.value)}
+                          required
+                          minLength={8}
+                        />
+                      </label>
+                      <label className="grid gap-1.5">
+                        <span className="text-xs font-medium text-[color:var(--bjork-text-muted)]">
+                          {lang === 'hi' ? 'पासवर्ड की पुष्टि करें' : 'Confirm Password'}
+                        </span>
+                        <input
+                          type="password"
+                          className="cb-input"
+                          value={confirmPassword}
+                          onChange={(e) => setConfirmPassword(e.target.value)}
+                          required
+                          minLength={8}
+                        />
+                      </label>
+                    </div>
+                    <BlockButton type="submit" variant="secondary" disabled={changingPassword}>
+                      {changingPassword
+                        ? lang === 'hi'
+                          ? 'अपडेट हो रहा है…'
+                          : 'Updating…'
+                        : lang === 'hi'
+                          ? 'पासवर्ड अपडेट करें'
+                          : 'Update Password'}
+                    </BlockButton>
+                  </form>
+                </section>
+              )}
+
+              {/* Active Sessions */}
+              {authUser && (
+                <section className="space-y-3 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-surface)] p-5 shadow-[var(--bjork-shadow-surface)]">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h2 className="text-[15px] font-semibold">{t.settings.activeSessions}</h2>
+                      <p className="text-xs text-[color:var(--bjork-text-muted)]">
+                        {t.settings.activeSessionsSub}
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      {sessions.filter((s) => !s.isCurrent).length > 0 && (
+                        <BlockButton
+                          variant="secondary"
+                          size="sm"
+                          disabled={revokingOthers}
+                          onClick={() => void handleRevokeOtherSessions()}
+                        >
+                          {revokingOthers
+                            ? lang === 'hi'
+                              ? 'हटा रहे हैं…'
+                              : 'Revoking…'
+                            : lang === 'hi'
+                              ? 'अन्य सभी लॉग आउट करें'
+                              : 'Sign Out Others'}
+                        </BlockButton>
+                      )}
+                      <BlockButton variant="secondary" size="sm" onClick={() => void loadSessions()}>
+                        {t.settings.refresh}
+                      </BlockButton>
+                    </div>
+                  </div>
+                  {sessionsLoading ? (
+                    <p className="text-xs text-[color:var(--bjork-text-muted)]">
+                      {lang === 'hi' ? 'सक्रिय सत्र लोड हो रहे हैं…' : 'Loading active sessions…'}
+                    </p>
+                  ) : sessions.length === 0 ? (
+                    <p className="text-xs text-[color:var(--bjork-text-muted)]">
+                      {lang === 'hi'
+                        ? 'कोई सक्रिय सत्र नहीं मिला।'
+                        : 'No active session records found.'}
+                    </p>
+                  ) : (
+                    <div className="space-y-2">
+                      {sessions.map((s) => (
+                        <div
+                          key={s.id}
+                          className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-[color:var(--bjork-border)] bg-[var(--bjork-panel)] px-4 py-3 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <p className="truncate font-medium">
+                              {s.userAgentSummary || 'Browser Session'}{' '}
+                              {s.isCurrent && (
+                                <span
+                                  className="ml-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold"
+                                  style={{
+                                    background: 'var(--blk-success-soft)',
+                                    color: 'var(--blk-success)',
+                                  }}
+                                >
+                                  {t.settings.current}
+                                </span>
+                              )}
+                            </p>
+                            <p className="mt-0.5 font-mono text-[11px] text-[color:var(--bjork-text-soft)]">
+                              {new Date(s.createdAt).toLocaleString()} ·{' '}
+                              {new Date(s.expiresAt).toLocaleDateString()}
+                            </p>
+                          </div>
+                          {!s.isCurrent && (
+                            <BlockButton
+                              variant="secondary"
+                              size="sm"
+                              onClick={() => void handleRevokeSession(s.id)}
+                            >
+                              {t.settings.revoke}
+                            </BlockButton>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </section>
+              )}
+
+              {/* DEACTIVATE OR PERMANENTLY DELETE ACCOUNT */}
+              {authUser && (
+                <AccountLifecycleSection
+                  portal="user"
+                  lang={lang}
+                  onToast={toast}
+                  onAccountEnded={() => {
+                    try {
+                      window.localStorage.removeItem(`inquirex_chats_${authUser.id}`);
+                    } catch {
+                      // ignore
+                    }
+                    clearAuthGuardCache();
+                    router.replace('/auth/login');
+                  }}
+                />
+              )}
+            </div>
+          )}
+
+          {/* ==================== 6C. DEDICATED SETTINGS PAGE (VOICE, NOTIFICATIONS & PRIVACY) ==================== */}
+          {view === 'settings' && (
+            <div className="flex max-w-4xl flex-col gap-5">
+              <div className="flex flex-wrap items-end justify-between gap-3">
+                <div>
+                  <h1 className="text-[24px] font-bold leading-[1.25] tracking-[-0.02em]">
+                    {t.settings.title}
+                  </h1>
+                  <p className="mt-1.5 text-[13px] text-[color:var(--bjork-text-muted)]">
+                    {lang === 'hi'
+                      ? 'एआई वॉइस चेंजर, सूचनाएँ और DPDP गोपनीयता प्राथमिकताएँ नियंत्रित करें।'
+                      : 'Configure AI voice & Read Aloud, workspace notifications, and DPDP privacy preferences.'}
+                  </p>
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <BlockButton
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => navigateToView('appearance')}
+                  >
+                    <span>{t.sidebar.appearancePalette}</span>
+                  </BlockButton>
+                  <BlockButton variant="secondary" size="sm" onClick={() => navigateToView('profile')}>
+                    <span>{t.sidebar.profile}</span>
+                  </BlockButton>
+                </div>
+              </div>
 
               {/* VOICE & READ ALOUD (SARVAM AI MULTILINGUAL TTS) */}
               <section className="space-y-4 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-surface)] p-5 shadow-[var(--bjork-shadow-surface)]">
@@ -2355,7 +2807,7 @@ export default function CorbelUserPortal({
                             }}
                             className={`flex cursor-pointer items-center justify-between gap-3 rounded-[12px] border p-3 transition-all ${
                               isSelected
-                                ? 'border-[color:var(--bjork-accent)] bg-[var(--bjork-accent-soft)] ring-1 ring-inset ring-[color:var(--bjork-accent)]/30'
+                                ? 'border-[color:var(--bjork-accent)] bg-[var(--bjork-accent-soft)]'
                                 : 'border-[color:var(--bjork-border)] bg-[var(--bjork-panel)] hover:border-[color:var(--bjork-border-strong)] hover:bg-[var(--bjork-surface-hover)]'
                             }`}
                           >
@@ -2466,135 +2918,6 @@ export default function CorbelUserPortal({
                 </div>
               </section>
 
-              {/* PROFILE */}
-              <section className="space-y-4 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-surface)] p-5 shadow-[var(--bjork-shadow-surface)]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h2 className="text-[15px] font-semibold">{t.settings.profileTitle}</h2>
-                  {authUser && (
-                    <span
-                      className="inline-flex items-center gap-1 rounded-full px-2.5 py-0.5 text-[11px] font-semibold"
-                      style={{
-                        background: authUser.emailVerified
-                          ? 'var(--blk-success-soft)'
-                          : 'var(--blk-warning-soft)',
-                        color: authUser.emailVerified
-                          ? 'var(--blk-success)'
-                          : 'var(--blk-warning)',
-                      }}
-                    >
-                      <ShieldCheck size={12} />
-                      {authUser.emailVerified
-                        ? lang === 'hi'
-                          ? 'ईमेल सत्यापित'
-                          : 'Email Verified'
-                        : lang === 'hi'
-                          ? 'ईमेल सत्यापन लंबित'
-                          : 'Email Pending Verification'}
-                    </span>
-                  )}
-                </div>
-                <form onSubmit={handleSaveProfile} className="space-y-3">
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <label className="grid gap-1.5">
-                      <span className="text-xs font-medium text-[color:var(--bjork-text-muted)]">
-                        {t.settings.displayName}
-                      </span>
-                      <input
-                        className="cb-input"
-                        value={userName}
-                        onChange={(e) => setUserName(e.target.value)}
-                        required
-                        minLength={2}
-                      />
-                    </label>
-                    <label className="grid gap-1.5">
-                      <span className="text-xs font-medium text-[color:var(--bjork-text-muted)]">
-                        {t.settings.email}
-                      </span>
-                      <input className="cb-input opacity-75" value={userEmail} readOnly />
-                    </label>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 pt-1">
-                    <BlockButton type="submit" disabled={profileSaving}>
-                      {profileSaving ? t.settings.saving : t.settings.saveProfile}
-                    </BlockButton>
-                    <BlockButton
-                      variant="secondary"
-                      onClick={() => void handleSignOut()}
-                      disabled={signingOut}
-                    >
-                      <LogOut />
-                      <span>{signingOut ? t.settings.signingOut : t.settings.signOut}</span>
-                    </BlockButton>
-                  </div>
-                </form>
-              </section>
-
-              {/* ACTIVE SESSIONS */}
-              {authUser && (
-                <section className="space-y-3 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-surface)] p-5 shadow-[var(--bjork-shadow-surface)]">
-                  <div className="flex items-center justify-between gap-2">
-                    <div>
-                      <h2 className="text-[15px] font-semibold">{t.settings.activeSessions}</h2>
-                      <p className="text-xs text-[color:var(--bjork-text-muted)]">
-                        {t.settings.activeSessionsSub}
-                      </p>
-                    </div>
-                    <BlockButton variant="secondary" size="sm" onClick={() => void loadSessions()}>
-                      {t.settings.refresh}
-                    </BlockButton>
-                  </div>
-                  {sessionsLoading ? (
-                    <p className="text-xs text-[color:var(--bjork-text-muted)]">
-                      {lang === 'hi' ? 'सक्रिय सत्र लोड हो रहे हैं…' : 'Loading active sessions…'}
-                    </p>
-                  ) : sessions.length === 0 ? (
-                    <p className="text-xs text-[color:var(--bjork-text-muted)]">
-                      {lang === 'hi' ? 'कोई सक्रिय सत्र नहीं मिला।' : 'No active session records found.'}
-                    </p>
-                  ) : (
-                    <div className="space-y-2">
-                      {sessions.map((s) => (
-                        <div
-                          key={s.id}
-                          className="flex flex-wrap items-center justify-between gap-3 rounded-[12px] border border-[color:var(--bjork-border)] bg-[var(--bjork-panel)] px-4 py-3 text-xs"
-                        >
-                          <div className="min-w-0">
-                            <p className="truncate font-medium">
-                              {s.userAgentSummary || 'Browser Session'}{' '}
-                              {s.isCurrent && (
-                                <span
-                                  className="ml-1.5 rounded-full px-2 py-0.5 text-[10px] font-semibold"
-                                  style={{
-                                    background: 'var(--blk-success-soft)',
-                                    color: 'var(--blk-success)',
-                                  }}
-                                >
-                                  {t.settings.current}
-                                </span>
-                              )}
-                            </p>
-                            <p className="mt-0.5 font-mono text-[11px] text-[color:var(--bjork-text-soft)]">
-                              {new Date(s.createdAt).toLocaleString()} ·{' '}
-                              {new Date(s.expiresAt).toLocaleDateString()}
-                            </p>
-                          </div>
-                          {!s.isCurrent && (
-                            <BlockButton
-                              variant="secondary"
-                              size="sm"
-                              onClick={() => void handleRevokeSession(s.id)}
-                            >
-                              {t.settings.revoke}
-                            </BlockButton>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-                </section>
-              )}
-
               {/* NOTIFICATIONS */}
               <section className="space-y-2 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-surface)] p-5 shadow-[var(--bjork-shadow-surface)]">
                 <h2 className="text-[15px] font-semibold">{t.settings.notifications}</h2>
@@ -2682,7 +3005,8 @@ export default function CorbelUserPortal({
           footer={
             inspectedCitation &&
             inspectedCitation.sourceUrl &&
-            inspectedCitation.sourceUrl !== '#private-document' ? (
+            inspectedCitation.sourceUrl !== '#private-document' &&
+            inspectedCitation.sourceUrl !== '#knowledge-base' ? (
               <a
                 href={inspectedCitation.sourceUrl}
                 target="_blank"
@@ -2692,6 +3016,15 @@ export default function CorbelUserPortal({
                 <span>{t.legalAid.openPortal}</span>
                 <ArrowUpRight size={14} />
               </a>
+            ) : inspectedCitation?.documentType === 'KNOWLEDGE_BASE' ? (
+              <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[color:var(--bjork-text-muted)]">
+                <Scale size={13} />
+                <span>
+                  {lang === 'hi'
+                    ? 'Inquire-X प्रकाशित कानूनी ज्ञान आधार (Knowledge Base)'
+                    : 'Inquire-X Published Legal Knowledge Base'}
+                </span>
+              </span>
             ) : (
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-[color:var(--bjork-text-muted)]">
                 <Lock size={13} />

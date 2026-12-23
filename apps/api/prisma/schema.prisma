@@ -29,11 +29,32 @@ enum AdvocateVerificationStatus {
   SUBMITTED
   UNDER_REVIEW
   ADDITIONAL_INFORMATION_REQUIRED
+  RESUBMITTED
   AUTHORITY_CHECK_PENDING
   VERIFIED_FOR_PLATFORM_PROFILE
   REJECTED
   SUSPENDED
   REVERIFICATION_REQUIRED
+}
+
+enum AdvocateDocumentType {
+  LLB_DEGREE_CERTIFICATE
+  LLB_PROVISIONAL_CERTIFICATE
+  LLB_MARKSHEETS
+  PRIOR_GRADUATION_CERTIFICATE
+  BAR_COUNCIL_ENROLLMENT_CERTIFICATE
+  AIBE_PASS_CERTIFICATE
+  CERTIFICATE_OF_PRACTICE
+  RESUME_CV
+  PROFILE_PHOTO
+}
+
+enum AdvocateDocumentReviewStatus {
+  UPLOADED
+  UNDER_REVIEW
+  VERIFIED
+  REJECTED
+  REPLACEMENT_REQUIRED
 }
 
 enum AuditOutcome {
@@ -109,6 +130,8 @@ model User {
   initiatedCalls          CallSession[]            @relation("CallCaller")
   receivedCalls           CallSession[]            @relation("CallCallee")
   privateDocuments        UserDocument[]
+  advocateNotifications   AdvocateNotification[]
+  uploadedKnowledgeDocs   KnowledgeBaseDocument[]
 
   @@index([accountStatus, createdAt])
   @@map("users")
@@ -268,11 +291,45 @@ model AdvocateProfile {
   yearsOfExperience  Int?                       @map("years_of_experience") @db.SmallInt
   primaryLanguage    String?                    @map("primary_language") @db.VarChar(10)
   languages          String[]                   @default([])
+  primaryPracticeArea String?                   @map("primary_practice_area") @db.VarChar(100)
   practiceAreas      String[]                   @default([]) @map("practice_areas")
   courtsOfPractice   String[]                   @default([]) @map("courts_of_practice")
+  lawFirmName        String?                    @map("law_firm_name") @db.VarChar(180)
+  officeAddress      String?                    @map("office_address") @db.VarChar(400)
   officeCity         String?                    @map("office_city") @db.VarChar(100)
   officeStateCode    String?                    @map("office_state_code") @db.VarChar(40)
+  pinCode            String?                    @map("pin_code") @db.VarChar(16)
+  consultationFeeInr Int?                       @map("consultation_fee_inr")
+  onlineConsultationEnabled   Boolean           @default(true) @map("online_consultation_enabled")
+  inPersonConsultationEnabled Boolean           @default(true) @map("in_person_consultation_enabled")
+  publicListingEnabled        Boolean           @default(true) @map("public_listing_enabled")
   availabilityStatus String                     @default("AVAILABLE") @map("availability_status") @db.VarChar(30)
+
+  // Private personal identity details (NEVER returned by public directory APIs)
+  fullLegalName      String?                    @map("full_legal_name") @db.VarChar(180)
+  dateOfBirth        String?                    @map("date_of_birth") @db.VarChar(20)
+  mobileNumber       String?                    @map("mobile_number") @db.VarChar(24)
+  residentialAddress String?                    @map("residential_address") @db.VarChar(400)
+
+  // Educational qualifications
+  lawDegree                String?              @default("LL.B.") @map("law_degree") @db.VarChar(80)
+  llbCourseType            String?              @map("llb_course_type") @db.VarChar(40)
+  universityName           String?              @map("university_name") @db.VarChar(200)
+  collegeName              String?              @map("college_name") @db.VarChar(200)
+  admissionYear            Int?                 @map("admission_year") @db.SmallInt
+  passingYear              Int?                 @map("passing_year") @db.SmallInt
+  degreeRegistrationNumber String?              @map("degree_registration_number") @db.VarChar(100)
+
+  // Bar Council & professional credential metadata (draft + latest record)
+  stateBarCouncil        String?                @map("state_bar_council") @db.VarChar(160)
+  enrollmentDate         String?                @map("enrollment_date") @db.VarChar(20)
+  enrollmentYear         Int?                   @map("enrollment_year") @db.SmallInt
+  currentPlaceOfPractice String?                @map("current_place_of_practice") @db.VarChar(180)
+  aibeStatus             String?                @map("aibe_status") @db.VarChar(40)
+  aibeRollNumber         String?                @map("aibe_roll_number") @db.VarChar(80)
+  copStatus              String?                @map("cop_status") @db.VarChar(40)
+  copDetails             String?                @map("cop_details") @db.VarChar(240)
+
   isDemoProfile      Boolean                    @default(false) @map("is_demo_profile")
   profileStatus      AdvocateProfileStatus      @default(DRAFT) @map("profile_status")
   verificationStatus AdvocateVerificationStatus @default(NOT_SUBMITTED) @map("verification_status")
@@ -282,6 +339,7 @@ model AdvocateProfile {
 
   user                     User                              @relation(fields: [userId], references: [id], onDelete: Restrict)
   verificationApplications AdvocateVerificationApplication[]
+  documents                AdvocateVerificationDocument[]
   matters                  LegalMatter[]
   conversations            Conversation[]
 
@@ -292,21 +350,72 @@ model AdvocateProfile {
 model AdvocateVerificationApplication {
   id                     String                     @id @default(uuid()) @db.Uuid
   advocateProfileId      String                     @map("advocate_profile_id") @db.Uuid
+  submissionNumber       Int                        @default(1) @map("submission_number")
   stateBarCouncil        String                     @map("state_bar_council") @db.VarChar(160)
   enrollmentNumberCipher String                     @map("enrollment_number_cipher")
   enrollmentDisplayMask  String                     @map("enrollment_display_mask") @db.VarChar(60)
+  enrollmentDate         String?                    @map("enrollment_date") @db.VarChar(20)
   enrollmentYear         Int?                       @map("enrollment_year") @db.SmallInt
+  currentPlaceOfPractice String?                    @map("current_place_of_practice") @db.VarChar(180)
+  aibeStatus             String?                    @map("aibe_status") @db.VarChar(40)
+  aibeRollNumber         String?                    @map("aibe_roll_number") @db.VarChar(80)
+  copStatus              String?                    @map("cop_status") @db.VarChar(40)
+  copDetails             String?                    @map("cop_details") @db.VarChar(240)
   status                 AdvocateVerificationStatus @default(SUBMITTED)
   decisionReason         String?                    @map("decision_reason")
   reviewedByUserId       String?                    @map("reviewed_by_user_id") @db.Uuid
+  reviewStartedAt        DateTime?                  @map("review_started_at") @db.Timestamptz
   reviewedAt             DateTime?                  @map("reviewed_at") @db.Timestamptz
   createdAt              DateTime                   @default(now()) @map("created_at") @db.Timestamptz
   updatedAt              DateTime                   @updatedAt @map("updated_at") @db.Timestamptz
 
-  advocateProfile AdvocateProfile @relation(fields: [advocateProfileId], references: [id], onDelete: Cascade)
+  advocateProfile AdvocateProfile                @relation(fields: [advocateProfileId], references: [id], onDelete: Cascade)
+  documents       AdvocateVerificationDocument[]
 
   @@index([status, createdAt])
   @@map("advocate_verification_applications")
+}
+
+model AdvocateVerificationDocument {
+  id                String                       @id @default(uuid()) @db.Uuid
+  advocateProfileId String                       @map("advocate_profile_id") @db.Uuid
+  applicationId     String?                      @map("application_id") @db.Uuid
+  documentType      AdvocateDocumentType         @map("document_type")
+  fileName          String                       @map("file_name") @db.VarChar(255)
+  mimeType          String                       @map("mime_type") @db.VarChar(120)
+  sizeBytes         Int                          @map("size_bytes")
+  sha256            String                       @db.VarChar(64)
+  storagePath       String                       @map("storage_path") @db.VarChar(500)
+  version           Int                          @default(1)
+  isCurrent         Boolean                      @default(true) @map("is_current")
+  status            AdvocateDocumentReviewStatus @default(UPLOADED)
+  adminRemark       String?                      @map("admin_remark")
+  reviewedByUserId  String?                      @map("reviewed_by_user_id") @db.Uuid
+  reviewedAt        DateTime?                    @map("reviewed_at") @db.Timestamptz
+  createdAt         DateTime                     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime                     @updatedAt @map("updated_at") @db.Timestamptz
+
+  advocateProfile AdvocateProfile                  @relation(fields: [advocateProfileId], references: [id], onDelete: Cascade)
+  application     AdvocateVerificationApplication? @relation(fields: [applicationId], references: [id], onDelete: SetNull)
+
+  @@index([advocateProfileId, documentType, isCurrent])
+  @@index([applicationId])
+  @@map("advocate_verification_documents")
+}
+
+model AdvocateNotification {
+  id        String    @id @default(uuid()) @db.Uuid
+  userId    String    @map("user_id") @db.Uuid
+  category  String    @default("VERIFICATION") @db.VarChar(40)
+  title     String    @db.VarChar(180)
+  body      String
+  readAt    DateTime? @map("read_at") @db.Timestamptz
+  createdAt DateTime  @default(now()) @map("created_at") @db.Timestamptz
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId, readAt, createdAt])
+  @@map("advocate_notifications")
 }
 
 model LegalMatter {
@@ -416,6 +525,8 @@ model UserDocument {
   mimeType           String              @map("mime_type") @db.VarChar(120)
   sizeBytes          Int                 @map("size_bytes")
   sha256             String              @db.VarChar(64)
+  storageProvider    String              @default("LOCAL_PRIVATE") @map("storage_provider") @db.VarChar(30)
+  storageKey         String?             @map("storage_key") @db.VarChar(500)
   storagePath        String              @map("storage_path") @db.VarChar(500)
   extractionMethod   String              @map("extraction_method") @db.VarChar(40)
   extractedCharCount Int                 @default(0) @map("extracted_char_count")
@@ -432,14 +543,18 @@ model UserDocument {
 }
 
 model UserDocumentChunk {
-  id          String   @id @default(uuid()) @db.Uuid
-  documentId  String   @map("document_id") @db.Uuid
-  ownerUserId String   @map("owner_user_id") @db.Uuid
-  chunkIndex  Int      @map("chunk_index")
-  pageNumber  Int      @default(1) @map("page_number")
-  content     String
-  tokenCount  Int      @default(0) @map("token_count")
-  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+  id             String                       @id @default(uuid()) @db.Uuid
+  documentId     String                       @map("document_id") @db.Uuid
+  ownerUserId    String                       @map("owner_user_id") @db.Uuid
+  chunkIndex     Int                          @map("chunk_index")
+  pageNumber     Int                          @default(1) @map("page_number")
+  sectionHeading String?                      @map("section_heading") @db.VarChar(200)
+  content        String
+  tokenCount     Int                          @default(0) @map("token_count")
+  embeddingModel String?                      @map("embedding_model") @db.VarChar(80)
+  embedding1024  Unsupported("public.vector(1024)")? @map("embedding_1024")
+  searchTsv      Unsupported("tsvector")?     @map("search_tsv")
+  createdAt      DateTime                     @default(now()) @map("created_at") @db.Timestamptz
 
   document UserDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
 
@@ -479,4 +594,325 @@ model FeatureFlag {
   updatedAt   DateTime @updatedAt @map("updated_at") @db.Timestamptz
 
   @@map("feature_flags")
+}
+
+model ApiKeyUsageEvent {
+  id          String   @id @default(uuid()) @db.Uuid
+  provider    String   @db.VarChar(40)
+  service     String   @db.VarChar(60)
+  envKeyName  String   @map("env_key_name") @db.VarChar(80)
+  model       String?  @db.VarChar(80)
+  statusCode  Int?     @map("status_code")
+  success     Boolean
+  cacheHit    Boolean  @default(false) @map("cache_hit")
+  latencyMs   Int      @default(0) @map("latency_ms")
+  inputUnits  Int      @default(0) @map("input_units")
+  outputUnits Int      @default(0) @map("output_units")
+  unitType    String   @default("requests") @map("unit_type") @db.VarChar(30)
+  errorCode   String?  @map("error_code") @db.VarChar(80)
+  actorRole   String?  @map("actor_role") @db.VarChar(30)
+  createdAt   DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([provider, createdAt])
+  @@index([service, createdAt])
+  @@index([success, statusCode, createdAt])
+  @@map("api_key_usage_events")
+}
+
+enum AiProviderConnectionStatus {
+  CONNECTED
+  DISCONNECTED
+  ERROR
+}
+
+enum AiCredentialValidationStatus {
+  VALID
+  INVALID
+  REVOKED
+}
+
+model AiProviderConfig {
+  id                   String                     @id @default(uuid()) @db.Uuid
+  provider             String                     @unique @db.VarChar(40)
+  displayName          String                     @map("display_name") @db.VarChar(120)
+  isEnabled            Boolean                    @default(true) @map("is_enabled")
+  connectionStatus     AiProviderConnectionStatus @default(DISCONNECTED) @map("connection_status")
+  activeVersionId      String?                    @map("active_version_id") @db.Uuid
+  ttsAvailable         Boolean                    @default(false) @map("tts_available")
+  llmAvailable         Boolean                    @default(false) @map("llm_available")
+  sttAvailable         Boolean                    @default(false) @map("stt_available")
+  lastValidatedAt      DateTime?                  @map("last_validated_at") @db.Timestamptz
+  lastValidationResult String?                    @map("last_validation_result") @db.VarChar(300)
+  lastErrorCategory    String?                    @map("last_error_category") @db.VarChar(60)
+  lastErrorMessage     String?                    @map("last_error_message") @db.VarChar(300)
+  lastErrorAt          DateTime?                  @map("last_error_at") @db.Timestamptz
+  createdAt            DateTime                   @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt            DateTime                   @updatedAt @map("updated_at") @db.Timestamptz
+
+  versions AiProviderCredentialVersion[]
+
+  @@map("ai_provider_configs")
+}
+
+model AiProviderCredentialVersion {
+  id                String                       @id @default(uuid()) @db.Uuid
+  providerConfigId  String                       @map("provider_config_id") @db.Uuid
+  provider          String                       @db.VarChar(40)
+  version           Int
+  encryptedSecret   String                       @map("encrypted_secret")
+  ivHex             String                       @map("iv_hex") @db.VarChar(64)
+  authTagHex        String                       @map("auth_tag_hex") @db.VarChar(64)
+  encryptionVersion String                       @default("aes-256-gcm-v1") @map("encryption_version") @db.VarChar(40)
+  maskedKey         String                       @map("masked_key") @db.VarChar(60)
+  keySha256         String                       @map("key_sha256") @db.VarChar(64)
+  isActive          Boolean                      @default(false) @map("is_active")
+  validatedAt       DateTime?                    @map("validated_at") @db.Timestamptz
+  validationStatus  AiCredentialValidationStatus @default(VALID) @map("validation_status")
+  validationMessage String?                      @map("validation_message") @db.VarChar(300)
+  createdByUserId   String?                      @map("created_by_user_id") @db.Uuid
+  activatedAt       DateTime?                    @map("activated_at") @db.Timestamptz
+  deactivatedAt     DateTime?                    @map("deactivated_at") @db.Timestamptz
+  createdAt         DateTime                     @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt         DateTime                     @updatedAt @map("updated_at") @db.Timestamptz
+
+  providerConfig AiProviderConfig @relation(fields: [providerConfigId], references: [id], onDelete: Cascade)
+
+  @@unique([providerConfigId, version])
+  @@index([provider, isActive])
+  @@map("ai_provider_credential_versions")
+}
+
+enum KnowledgeBaseAudience {
+  USER
+  ADVOCATE
+  BOTH
+}
+
+enum KnowledgeBaseDocumentStatus {
+  DRAFT
+  PROCESSING
+  INDEXED
+  PUBLISHED
+  FAILED
+  DISABLED
+  ARCHIVED
+}
+
+enum KnowledgeBaseVersionStatus {
+  PROCESSING
+  INDEXED
+  PUBLISHED
+  SUPERSEDED
+  FAILED
+  ARCHIVED
+}
+
+enum LegalAuthorityType {
+  OFFICIAL_LEGISLATION
+  GOVERNMENT_NOTIFICATION
+  OFFICIAL_RULES_REGULATIONS
+  COURT_JUDGMENT
+  GOVERNMENT_PUBLICATION
+  VERIFIED_SECONDARY_REFERENCE
+  INTERNAL_REFERENCE
+  GENERAL_EDUCATIONAL
+}
+
+enum KnowledgeBaseJobType {
+  DOCUMENT_INGEST
+  DOCUMENT_REPROCESS
+  DOCUMENT_MIGRATE_EMBEDDINGS
+  DOCUMENT_DELETE
+}
+
+enum KnowledgeBaseJobStatus {
+  QUEUED
+  RUNNING
+  COMPLETED
+  FAILED
+  DEAD_LETTER
+}
+
+model KnowledgeBaseDocument {
+  id                  String                      @id @default(uuid()) @db.Uuid
+  title               String                      @map("title") @db.VarChar(200)
+  description         String?                     @db.VarChar(1200)
+  category            String                      @db.VarChar(80)
+  tags                String[]                    @default([])
+  audience            KnowledgeBaseAudience       @default(BOTH)
+  jurisdiction        String                      @default("India") @db.VarChar(100)
+  language            String                      @default("en") @db.VarChar(20)
+  documentType        String                      @default("LEGAL_REFERENCE") @map("document_type") @db.VarChar(60)
+  authorityType       LegalAuthorityType          @default(GENERAL_EDUCATIONAL) @map("authority_type")
+  sourceAuthority     String?                     @map("source_authority") @db.VarChar(200)
+  sourceUrl           String?                     @map("source_url") @db.VarChar(500)
+  publicationDate     DateTime?                   @map("publication_date") @db.Timestamptz
+  effectiveDate       DateTime?                   @map("effective_date") @db.Timestamptz
+  amendmentDate       DateTime?                   @map("amendment_date") @db.Timestamptz
+  lastVerifiedDate    DateTime?                   @map("last_verified_date") @db.Timestamptz
+  isSuperseded        Boolean                     @default(false) @map("is_superseded")
+  status              KnowledgeBaseDocumentStatus @default(PROCESSING)
+  activeVersionId     String?                     @map("active_version_id") @db.Uuid
+  latestVersionNumber Int                         @default(1) @map("latest_version_number")
+  uploadedByUserId    String                      @map("uploaded_by_user_id") @db.Uuid
+  publishedAt         DateTime?                   @map("published_at") @db.Timestamptz
+  disabledAt          DateTime?                   @map("disabled_at") @db.Timestamptz
+  archivedAt          DateTime?                   @map("archived_at") @db.Timestamptz
+  createdAt           DateTime                    @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt           DateTime                    @updatedAt @map("updated_at") @db.Timestamptz
+
+  uploadedBy User                           @relation(fields: [uploadedByUserId], references: [id], onDelete: Restrict)
+  versions   KnowledgeBaseDocumentVersion[]
+  chunks     KnowledgeBaseChunk[]
+  jobs       KnowledgeBaseIngestionJob[]
+
+  @@index([status, audience])
+  @@index([category, status])
+  @@index([jurisdiction, authorityType, status])
+  @@index([createdAt])
+  @@map("knowledge_base_documents")
+}
+
+model KnowledgeBaseDocumentVersion {
+  id                     String                     @id @default(uuid()) @db.Uuid
+  documentId             String                     @map("document_id") @db.Uuid
+  versionNumber          Int                        @map("version_number")
+  fileName               String                     @map("file_name") @db.VarChar(255)
+  mimeType               String                     @map("mime_type") @db.VarChar(120)
+  sizeBytes              Int                        @map("size_bytes")
+  sha256                 String                     @db.VarChar(64)
+  storageProvider        String                     @default("LOCAL_PRIVATE") @map("storage_provider") @db.VarChar(30)
+  storageKey             String?                    @map("storage_key") @db.VarChar(500)
+  storagePath            String                     @map("storage_path") @db.VarChar(500)
+  extractionMethod       String                     @default("PENDING") @map("extraction_method") @db.VarChar(40)
+  extractedCharCount     Int                        @default(0) @map("extracted_char_count")
+  pageCount              Int                        @default(0) @map("page_count")
+  chunkCount             Int                        @default(0) @map("chunk_count")
+  embeddingProvider      String                     @default("bge-m3") @map("embedding_provider") @db.VarChar(40)
+  embeddingModel         String                     @default("BAAI/bge-m3") @map("embedding_model") @db.VarChar(80)
+  embeddingModelRevision String?                    @map("embedding_model_revision") @db.VarChar(80)
+  embeddingDimensions    Int                        @default(1024) @map("embedding_dimensions")
+  chunkingVersion        String                     @default("legal-v2") @map("chunking_version") @db.VarChar(40)
+  normalizationVersion   String                     @default("norm-v2") @map("normalization_version") @db.VarChar(40)
+  ocrStatus              String                     @default("NOT_NEEDED") @map("ocr_status") @db.VarChar(30)
+  ocrConfidence          Float?                     @map("ocr_confidence")
+  lowQualityPages        Int[]                      @default([]) @map("low_quality_pages")
+  extractedStructureJson Json?                      @map("extracted_structure_json")
+  status                 KnowledgeBaseVersionStatus @default(PROCESSING)
+  progressPct            Int                        @default(0) @map("progress_pct")
+  processingStage        String                     @default("QUEUED") @map("processing_stage") @db.VarChar(60)
+  retryCount             Int                        @default(0) @map("retry_count")
+  errorMessage           String?                    @map("error_message") @db.VarChar(400)
+  malwareScanStatus      String                     @default("UNAVAILABLE_HEURISTIC_ONLY") @map("malware_scan_status") @db.VarChar(40)
+  promptInjectionCount   Int                        @default(0) @map("prompt_injection_count")
+  uploadedByUserId       String                     @map("uploaded_by_user_id") @db.Uuid
+  indexedAt              DateTime?                  @map("indexed_at") @db.Timestamptz
+  publishedAt            DateTime?                  @map("published_at") @db.Timestamptz
+  createdAt              DateTime                   @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt              DateTime                   @updatedAt @map("updated_at") @db.Timestamptz
+
+  document KnowledgeBaseDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  chunks   KnowledgeBaseChunk[]
+
+  @@unique([documentId, versionNumber])
+  @@index([documentId, status])
+  @@map("knowledge_base_document_versions")
+}
+
+model KnowledgeBaseChunk {
+  id                String                       @id @default(uuid()) @db.Uuid
+  documentId        String                       @map("document_id") @db.Uuid
+  versionId         String                       @map("version_id") @db.Uuid
+  versionNumber     Int                          @map("version_number")
+  chunkIndex        Int                          @map("chunk_index")
+  pageNumber        Int                          @default(1) @map("page_number")
+  pageStart         Int                          @default(1) @map("page_start")
+  pageEnd           Int                          @default(1) @map("page_end")
+  parentHeading     String?                      @map("parent_heading") @db.VarChar(200)
+  chapter           String?                      @db.VarChar(160)
+  section           String?                      @db.VarChar(160)
+  subsection        String?                      @db.VarChar(120)
+  clause            String?                      @db.VarChar(120)
+  sectionHeading    String?                      @map("section_heading") @db.VarChar(200)
+  content           String
+  contentHash       String?                      @map("content_hash") @db.VarChar(64)
+  tokenCount        Int                          @default(0) @map("token_count")
+  language          String                       @default("en") @db.VarChar(20)
+  category          String                       @db.VarChar(80)
+  audience          KnowledgeBaseAudience
+  jurisdiction      String                       @default("India") @db.VarChar(100)
+  authorityType     LegalAuthorityType           @default(GENERAL_EDUCATIONAL) @map("authority_type")
+  sourceAuthority   String?                      @map("source_authority") @db.VarChar(200)
+  effectiveDate     DateTime?                    @map("effective_date") @db.Timestamptz
+  extractionMethod  String?                      @map("extraction_method") @db.VarChar(40)
+  chunkingVersion   String                       @default("legal-v2") @map("chunking_version") @db.VarChar(40)
+  embeddingModel    String                       @default("BAAI/bge-m3") @map("embedding_model") @db.VarChar(80)
+  embeddingRevision String?                      @map("embedding_revision") @db.VarChar(80)
+  embeddedAt        DateTime?                    @map("embedded_at") @db.Timestamptz
+  embedding         Float[]                      @default([])
+  embedding1024     Unsupported("public.vector(1024)")? @map("embedding_1024")
+  searchTsv         Unsupported("tsvector")?     @map("search_tsv")
+  createdAt         DateTime                     @default(now()) @map("created_at") @db.Timestamptz
+
+  document KnowledgeBaseDocument        @relation(fields: [documentId], references: [id], onDelete: Cascade)
+  version  KnowledgeBaseDocumentVersion @relation(fields: [versionId], references: [id], onDelete: Cascade)
+
+  @@index([documentId, versionId])
+  @@index([audience, category])
+  @@index([versionId, chunkIndex])
+  @@index([embeddingModel])
+  @@map("knowledge_base_chunks")
+}
+
+model KnowledgeBaseIngestionJob {
+  id              String                 @id @default(uuid()) @db.Uuid
+  correlationId   String                 @map("correlation_id") @db.VarChar(80)
+  documentId      String                 @map("document_id") @db.Uuid
+  versionId       String?                @map("version_id") @db.Uuid
+  jobType         KnowledgeBaseJobType   @map("job_type")
+  status          KnowledgeBaseJobStatus @default(QUEUED)
+  queueBackend    String                 @default("DB_WORKER") @map("queue_backend") @db.VarChar(30)
+  attempts        Int                    @default(0)
+  maxAttempts     Int                    @default(3) @map("max_attempts")
+  progressPct     Int                    @default(0) @map("progress_pct")
+  stage           String                 @default("QUEUED") @db.VarChar(60)
+  errorMessage    String?                @map("error_message") @db.VarChar(400)
+  nextRunAt       DateTime?              @map("next_run_at") @db.Timestamptz
+  startedAt       DateTime?              @map("started_at") @db.Timestamptz
+  completedAt     DateTime?              @map("completed_at") @db.Timestamptz
+  createdAt       DateTime               @default(now()) @map("created_at") @db.Timestamptz
+  updatedAt       DateTime               @updatedAt @map("updated_at") @db.Timestamptz
+
+  document KnowledgeBaseDocument @relation(fields: [documentId], references: [id], onDelete: Cascade)
+
+  @@index([status, nextRunAt])
+  @@index([documentId, createdAt])
+  @@map("knowledge_base_ingestion_jobs")
+}
+
+model RagRetrievalLog {
+  id                  String   @id @default(uuid()) @db.Uuid
+  queryId             String   @map("query_id") @db.VarChar(80)
+  actorRole           String   @map("actor_role") @db.VarChar(30)
+  allowedAudiences    String[] @default([]) @map("allowed_audiences")
+  detectedLanguage    String   @default("en") @map("detected_language") @db.VarChar(20)
+  denseCount          Int      @default(0) @map("dense_count")
+  keywordCount        Int      @default(0) @map("keyword_count")
+  fusedCount          Int      @default(0) @map("fused_count")
+  rerankedCount       Int      @default(0) @map("reranked_count")
+  rerankerUsed        Boolean  @default(false) @map("reranker_used")
+  selectedChunkIds    String[] @default([]) @map("selected_chunk_ids")
+  embeddingModel      String   @default("BAAI/bge-m3") @map("embedding_model") @db.VarChar(80)
+  llmProvider         String?  @map("llm_provider") @db.VarChar(60)
+  embeddingLatencyMs  Int      @default(0) @map("embedding_latency_ms")
+  retrievalLatencyMs  Int      @default(0) @map("retrieval_latency_ms")
+  rerankLatencyMs     Int      @default(0) @map("rerank_latency_ms")
+  llmLatencyMs        Int      @default(0) @map("llm_latency_ms")
+  totalLatencyMs      Int      @default(0) @map("total_latency_ms")
+  errorCategory       String?  @map("error_category") @db.VarChar(60)
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz
+
+  @@index([createdAt])
+  @@index([actorRole, createdAt])
+  @@map("rag_retrieval_logs")
 }

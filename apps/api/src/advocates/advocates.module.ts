@@ -25,6 +25,9 @@ import {
 import { FileInterceptor } from '@nestjs/platform-express';
 import type { Request, Response } from 'express';
 import {
+  AccountStatus,
+  AdvocateDocumentReviewStatus,
+  AdvocateDocumentType,
   AdvocateProfileStatus,
   AdvocateVerificationStatus,
   ConversationStatus,
@@ -40,6 +43,16 @@ import {
 } from '../auth/auth.guards';
 import { encryptSecret } from '../common/crypto.util';
 import {
+  ADVOCATE_DOC_MAX_PDF_BYTES,
+  ADVOCATE_VERIFICATION_REQUIREMENTS,
+  detectImageExtensionFromMagic,
+  getRequirementByType,
+  isValidPdfBuffer,
+  signDocumentAccessToken,
+  verifyDocumentAccessToken,
+} from './advocate-verification.config';
+import {
+  AdminDocumentReviewDto,
   AdminVerificationDecisionDto,
   SendMessageDto,
   StartConversationDto,
@@ -64,6 +77,7 @@ function getClientIp(req: Request): string {
 }
 
 const CHAT_ATTACHMENTS_ROOT = path.resolve(process.cwd(), '.chat_attachments');
+const VERIFICATION_DOCS_ROOT = path.resolve(process.cwd(), '.advocate_verification_docs');
 const MAX_CHAT_ATTACHMENT_BYTES = 20 * 1024 * 1024; // 20 MB
 const BLOCKED_EXTENSIONS = new Set([
   '.exe', '.bat', '.cmd', '.sh', '.ps1', '.msi', '.js', '.mjs', '.cjs', '.html', '.htm', '.svg',
@@ -162,6 +176,8 @@ export class AdvocatesService {
       where: {
         verificationStatus: AdvocateVerificationStatus.VERIFIED_FOR_PLATFORM_PROFILE,
         profileStatus: AdvocateProfileStatus.ACTIVE,
+        publicListingEnabled: true,
+        user: { accountStatus: AccountStatus.ACTIVE },
       },
       orderBy: [{ availabilityStatus: 'asc' }, { publicDisplayName: 'asc' }],
     });
@@ -264,6 +280,8 @@ export class AdvocatesService {
         id: advocateProfileId,
         verificationStatus: AdvocateVerificationStatus.VERIFIED_FOR_PLATFORM_PROFILE,
         profileStatus: AdvocateProfileStatus.ACTIVE,
+        publicListingEnabled: true,
+        user: { accountStatus: AccountStatus.ACTIVE },
       },
       include: {
         verificationApplications: {
@@ -425,6 +443,8 @@ export class AdvocatesService {
         id: advocateProfileId,
         verificationStatus: AdvocateVerificationStatus.VERIFIED_FOR_PLATFORM_PROFILE,
         profileStatus: AdvocateProfileStatus.ACTIVE,
+        publicListingEnabled: true,
+        user: { accountStatus: AccountStatus.ACTIVE },
       },
     });
     if (!advocate) {
@@ -1075,24 +1095,217 @@ export class AdvocatesService {
     return { deleted: true, id: conv.id };
   }
 
-  // ── Advocate Self-Service ──────────────────────────────────────────
+  // ── Advocate Self-Service & Verification System ────────────────────
+  private async createAdvocateNotification(userId: string, title: string, body: string) {
+    await this.prisma.advocateNotification
+      .create({
+        data: {
+          userId,
+          category: 'VERIFICATION',
+          title: title.slice(0, 180),
+          body,
+        },
+      })
+      .catch(() => {});
+  }
+
+  private evaluateSubmissionReadiness(
+    profile: {
+      fullLegalName: string | null;
+      publicDisplayName: string;
+      officeCity: string | null;
+      practiceAreas: string[];
+      universityName: string | null;
+      passingYear: number | null;
+      stateBarCouncil: string | null;
+    },
+    currentDocs: { documentType: AdvocateDocumentType; status: AdvocateDocumentReviewStatus }[],
+    hasEnrollmentNumber: boolean,
+  ): { canSubmit: boolean; missing: string[] } {
+    const missing: string[] = [];
+    if (!profile.fullLegalName?.trim()) missing.push('Full Legal Name (Personal Information)');
+    if (!profile.publicDisplayName?.trim()) missing.push('Public Display Name');
+    if (!profile.officeCity?.trim()) missing.push('Office City');
+    if (!profile.practiceAreas || profile.practiceAreas.length === 0) {
+      missing.push('At least one Practice Area');
+    }
+    if (!profile.universityName?.trim()) missing.push('University Name (Educational Qualifications)');
+    if (!profile.passingYear) missing.push('Passing Year (Educational Qualifications)');
+    if (!profile.stateBarCouncil?.trim()) missing.push('State Bar Council');
+    if (!hasEnrollmentNumber) missing.push('Advocate Enrollment Number');
+
+    const hasLlbDoc = currentDocs.some(
+      (d) =>
+        (d.documentType === AdvocateDocumentType.LLB_DEGREE_CERTIFICATE ||
+          d.documentType === AdvocateDocumentType.LLB_PROVISIONAL_CERTIFICATE) &&
+        d.status !== AdvocateDocumentReviewStatus.REJECTED &&
+        d.status !== AdvocateDocumentReviewStatus.REPLACEMENT_REQUIRED,
+    );
+    if (!hasLlbDoc) {
+      missing.push('LL.B. Degree Certificate (or LL.B. Provisional Certificate PDF)');
+    }
+
+    const hasBarDoc = currentDocs.some(
+      (d) =>
+        d.documentType === AdvocateDocumentType.BAR_COUNCIL_ENROLLMENT_CERTIFICATE &&
+        d.status !== AdvocateDocumentReviewStatus.REJECTED &&
+        d.status !== AdvocateDocumentReviewStatus.REPLACEMENT_REQUIRED,
+    );
+    if (!hasBarDoc) {
+      missing.push('State Bar Council Enrollment Certificate (PDF)');
+    }
+
+    const needsReplacement = currentDocs.filter(
+      (d) =>
+        d.status === AdvocateDocumentReviewStatus.REPLACEMENT_REQUIRED ||
+        d.status === AdvocateDocumentReviewStatus.REJECTED,
+    );
+    if (needsReplacement.length > 0) {
+      missing.push(
+        `Replace ${needsReplacement.length} rejected / replacement-required document${needsReplacement.length > 1 ? 's' : ''}`,
+      );
+    }
+
+    return { canSubmit: missing.length === 0, missing };
+  }
+
+  private buildVerificationTimeline(params: {
+    accountCreatedAt: Date;
+    profileCompleted: boolean;
+    latestApp: {
+      status: AdvocateVerificationStatus;
+      createdAt: Date;
+      reviewStartedAt: Date | null;
+      reviewedAt: Date | null;
+    } | null;
+    profileStatus: AdvocateProfileStatus;
+    verificationStatus: AdvocateVerificationStatus;
+    publicListingEnabled: boolean;
+    verifiedAt: Date | null;
+  }) {
+    const app = params.latestApp;
+    const isSubmitted = Boolean(app);
+    const isReviewStarted = Boolean(
+      app &&
+        (app.reviewStartedAt ||
+          app.status === AdvocateVerificationStatus.UNDER_REVIEW ||
+          app.status === AdvocateVerificationStatus.ADDITIONAL_INFORMATION_REQUIRED ||
+          app.status === AdvocateVerificationStatus.VERIFIED_FOR_PLATFORM_PROFILE ||
+          app.status === AdvocateVerificationStatus.REJECTED),
+    );
+    const isDecided = Boolean(
+      app &&
+        (app.status === AdvocateVerificationStatus.VERIFIED_FOR_PLATFORM_PROFILE ||
+          app.status === AdvocateVerificationStatus.REJECTED ||
+          app.status === AdvocateVerificationStatus.ADDITIONAL_INFORMATION_REQUIRED),
+    );
+    const isPublicActive =
+      params.verificationStatus === AdvocateVerificationStatus.VERIFIED_FOR_PLATFORM_PROFILE &&
+      params.profileStatus === AdvocateProfileStatus.ACTIVE &&
+      params.publicListingEnabled;
+
+    return [
+      {
+        key: 'account_created',
+        label: 'Account Created',
+        state: 'DONE' as const,
+        timestamp: params.accountCreatedAt.toISOString(),
+      },
+      {
+        key: 'profile_completed',
+        label: 'Profile Completed',
+        state: params.profileCompleted ? ('DONE' as const) : ('CURRENT' as const),
+        timestamp: null as string | null,
+      },
+      {
+        key: 'documents_submitted',
+        label:
+          app?.status === AdvocateVerificationStatus.RESUBMITTED
+            ? 'Documents Resubmitted'
+            : 'Documents Submitted',
+        state: isSubmitted
+          ? ('DONE' as const)
+          : params.profileCompleted
+            ? ('CURRENT' as const)
+            : ('PENDING' as const),
+        timestamp: app ? app.createdAt.toISOString() : null,
+      },
+      {
+        key: 'admin_review',
+        label: 'Admin Review Started',
+        state: isReviewStarted
+          ? isDecided
+            ? ('DONE' as const)
+            : ('CURRENT' as const)
+          : isSubmitted
+            ? ('CURRENT' as const)
+            : ('PENDING' as const),
+        timestamp: app?.reviewStartedAt?.toISOString() ?? null,
+      },
+      {
+        key: 'decision',
+        label:
+          app?.status === AdvocateVerificationStatus.VERIFIED_FOR_PLATFORM_PROFILE
+            ? 'Verification Approved'
+            : app?.status === AdvocateVerificationStatus.REJECTED
+              ? 'Verification Rejected'
+              : app?.status === AdvocateVerificationStatus.ADDITIONAL_INFORMATION_REQUIRED
+                ? 'Documents Required'
+                : 'Verification Decision',
+        state:
+          app?.status === AdvocateVerificationStatus.VERIFIED_FOR_PLATFORM_PROFILE
+            ? ('DONE' as const)
+            : app?.status === AdvocateVerificationStatus.REJECTED ||
+                app?.status === AdvocateVerificationStatus.ADDITIONAL_INFORMATION_REQUIRED
+              ? ('ACTION_REQUIRED' as const)
+              : ('PENDING' as const),
+        timestamp: app?.reviewedAt?.toISOString() ?? null,
+      },
+      {
+        key: 'public_listing',
+        label: 'Public Listing Activated',
+        state: isPublicActive ? ('DONE' as const) : ('PENDING' as const),
+        timestamp: isPublicActive ? params.verifiedAt?.toISOString() ?? null : null,
+      },
+    ];
+  }
+
   async getOwnAdvocateProfile(userId: string) {
     const profile = await this.prisma.advocateProfile.findUnique({
       where: { userId },
       include: {
+        user: {
+          select: {
+            email: true,
+            displayName: true,
+            accountStatus: true,
+            createdAt: true,
+          },
+        },
         verificationApplications: {
           orderBy: { createdAt: 'desc' },
-          take: 1,
+          take: 15,
           select: {
             id: true,
+            submissionNumber: true,
             stateBarCouncil: true,
             enrollmentDisplayMask: true,
+            enrollmentDate: true,
             enrollmentYear: true,
+            currentPlaceOfPractice: true,
+            aibeStatus: true,
+            aibeRollNumber: true,
+            copStatus: true,
+            copDetails: true,
             status: true,
             decisionReason: true,
+            reviewStartedAt: true,
             createdAt: true,
             reviewedAt: true,
           },
+        },
+        documents: {
+          orderBy: [{ documentType: 'asc' }, { version: 'desc' }],
         },
       },
     });
@@ -1102,7 +1315,95 @@ export class AdvocatesService {
         message: 'Advocate profile not initialized.',
       });
     }
+
+    const notifications = await this.prisma.advocateNotification.findMany({
+      where: { userId },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
+    });
+
+    const latestApp = profile.verificationApplications[0] ?? null;
+    const currentDocs = profile.documents.filter((d) => d.isCurrent);
+    const historyDocs = profile.documents.filter((d) => !d.isCurrent);
+    const credentialDocs = currentDocs.filter(
+      (d) => d.documentType !== AdvocateDocumentType.PROFILE_PHOTO,
+    );
+    const profilePhotoDoc =
+      currentDocs.find((d) => d.documentType === AdvocateDocumentType.PROFILE_PHOTO) ?? null;
+
+    const readiness = this.evaluateSubmissionReadiness(
+      profile,
+      credentialDocs,
+      Boolean(latestApp?.enrollmentDisplayMask),
+    );
+
+    const profileCompleted = Boolean(
+      profile.fullLegalName?.trim() &&
+        profile.publicDisplayName.trim() &&
+        profile.officeCity?.trim() &&
+        profile.universityName?.trim() &&
+        profile.passingYear &&
+        profile.practiceAreas.length > 0,
+    );
+
+    const verifiedCount = credentialDocs.filter(
+      (d) => d.status === AdvocateDocumentReviewStatus.VERIFIED,
+    ).length;
+    const pendingCount = credentialDocs.filter(
+      (d) =>
+        d.status === AdvocateDocumentReviewStatus.UPLOADED ||
+        d.status === AdvocateDocumentReviewStatus.UNDER_REVIEW,
+    ).length;
+    const replacementRequiredCount = credentialDocs.filter(
+      (d) => d.status === AdvocateDocumentReviewStatus.REPLACEMENT_REQUIRED,
+    ).length;
+    const rejectedCount = credentialDocs.filter(
+      (d) => d.status === AdvocateDocumentReviewStatus.REJECTED,
+    ).length;
+
+    const hasLlbDoc = credentialDocs.some(
+      (d) =>
+        d.documentType === AdvocateDocumentType.LLB_DEGREE_CERTIFICATE ||
+        d.documentType === AdvocateDocumentType.LLB_PROVISIONAL_CERTIFICATE,
+    );
+    const hasBarDoc = credentialDocs.some(
+      (d) => d.documentType === AdvocateDocumentType.BAR_COUNCIL_ENROLLMENT_CERTIFICATE,
+    );
+    const progressPoints =
+      (profileCompleted ? 30 : 12) +
+      (hasLlbDoc ? 20 : 0) +
+      (hasBarDoc ? 20 : 0) +
+      (latestApp ? 15 : 0) +
+      (profile.verificationStatus === AdvocateVerificationStatus.VERIFIED_FOR_PLATFORM_PROFILE
+        ? 15
+        : Math.min(10, verifiedCount * 5));
+
+    const timeline = this.buildVerificationTimeline({
+      accountCreatedAt: profile.user.createdAt,
+      profileCompleted,
+      latestApp,
+      profileStatus: profile.profileStatus,
+      verificationStatus: profile.verificationStatus,
+      publicListingEnabled: profile.publicListingEnabled,
+      verifiedAt: profile.verifiedAt,
+    });
+
+    const mapDoc = (d: (typeof profile.documents)[number]) => ({
+      id: d.id,
+      documentType: d.documentType,
+      fileName: d.fileName,
+      mimeType: d.mimeType,
+      sizeBytes: d.sizeBytes,
+      version: d.version,
+      isCurrent: d.isCurrent,
+      status: d.status,
+      adminRemark: d.adminRemark,
+      reviewedAt: d.reviewedAt?.toISOString() ?? null,
+      uploadedAt: d.createdAt.toISOString(),
+    });
+
     return {
+      // Backward-compatible top-level fields
       id: profile.id,
       publicDisplayName: profile.publicDisplayName,
       professionalBio: profile.professionalBio,
@@ -1117,7 +1418,121 @@ export class AdvocatesService {
       profileStatus: profile.profileStatus,
       verificationStatus: profile.verificationStatus,
       verifiedAt: profile.verifiedAt?.toISOString() ?? null,
-      latestApplication: profile.verificationApplications[0] ?? null,
+      latestApplication: latestApp
+        ? {
+            id: latestApp.id,
+            submissionNumber: latestApp.submissionNumber,
+            stateBarCouncil: latestApp.stateBarCouncil,
+            enrollmentDisplayMask: latestApp.enrollmentDisplayMask,
+            enrollmentDate: latestApp.enrollmentDate,
+            enrollmentYear: latestApp.enrollmentYear,
+            currentPlaceOfPractice: latestApp.currentPlaceOfPractice,
+            aibeStatus: latestApp.aibeStatus,
+            aibeRollNumber: latestApp.aibeRollNumber,
+            copStatus: latestApp.copStatus,
+            copDetails: latestApp.copDetails,
+            status: latestApp.status,
+            decisionReason: latestApp.decisionReason,
+            reviewStartedAt: latestApp.reviewStartedAt?.toISOString() ?? null,
+            createdAt: latestApp.createdAt.toISOString(),
+            reviewedAt: latestApp.reviewedAt?.toISOString() ?? null,
+          }
+        : null,
+
+      // Separated structured sections
+      personal: {
+        fullLegalName: profile.fullLegalName || profile.user.displayName,
+        publicDisplayName: profile.publicDisplayName,
+        dateOfBirth: profile.dateOfBirth,
+        email: profile.user.email,
+        mobileNumber: profile.mobileNumber,
+        residentialAddress: profile.residentialAddress,
+        officeAddress: profile.officeAddress,
+        officeCity: profile.officeCity,
+        officeStateCode: profile.officeStateCode,
+        pinCode: profile.pinCode,
+        profilePhotoDocId: profilePhotoDoc?.id ?? null,
+      },
+      education: {
+        lawDegree: profile.lawDegree || 'LL.B.',
+        llbCourseType: profile.llbCourseType || 'THREE_YEAR',
+        universityName: profile.universityName,
+        collegeName: profile.collegeName,
+        admissionYear: profile.admissionYear,
+        passingYear: profile.passingYear,
+        degreeRegistrationNumber: profile.degreeRegistrationNumber,
+      },
+      barCouncil: {
+        stateBarCouncil: profile.stateBarCouncil || latestApp?.stateBarCouncil || '',
+        enrollmentDisplayMask: latestApp?.enrollmentDisplayMask ?? null,
+        hasStoredEnrollment: Boolean(latestApp?.enrollmentDisplayMask),
+        enrollmentDate: profile.enrollmentDate || latestApp?.enrollmentDate || '',
+        enrollmentYear: profile.enrollmentYear ?? latestApp?.enrollmentYear ?? null,
+        currentPlaceOfPractice:
+          profile.currentPlaceOfPractice || latestApp?.currentPlaceOfPractice || '',
+        aibeStatus: profile.aibeStatus || latestApp?.aibeStatus || 'NOT_APPLICABLE',
+        aibeRollNumber: profile.aibeRollNumber || latestApp?.aibeRollNumber || '',
+        copStatus: profile.copStatus || latestApp?.copStatus || 'NOT_APPLICABLE',
+        copDetails: profile.copDetails || latestApp?.copDetails || '',
+      },
+      professional: {
+        yearsOfExperience: profile.yearsOfExperience,
+        primaryPracticeArea:
+          profile.primaryPracticeArea || profile.practiceAreas[0] || '',
+        practiceAreas: profile.practiceAreas,
+        courtsOfPractice: profile.courtsOfPractice,
+        languages: profile.languages,
+        professionalBio: profile.professionalBio,
+        lawFirmName: profile.lawFirmName,
+        officeAddress: profile.officeAddress,
+        consultationFeeInr: profile.consultationFeeInr,
+        onlineConsultationEnabled: profile.onlineConsultationEnabled,
+        inPersonConsultationEnabled: profile.inPersonConsultationEnabled,
+        availabilityStatus: profile.availabilityStatus,
+        publicListingEnabled: profile.publicListingEnabled,
+      },
+      documents: currentDocs.map(mapDoc),
+      documentHistory: historyDocs.map(mapDoc),
+      applications: profile.verificationApplications.map((a) => ({
+        id: a.id,
+        submissionNumber: a.submissionNumber,
+        stateBarCouncil: a.stateBarCouncil,
+        enrollmentDisplayMask: a.enrollmentDisplayMask,
+        enrollmentYear: a.enrollmentYear,
+        status: a.status,
+        decisionReason: a.decisionReason,
+        createdAt: a.createdAt.toISOString(),
+        reviewStartedAt: a.reviewStartedAt?.toISOString() ?? null,
+        reviewedAt: a.reviewedAt?.toISOString() ?? null,
+      })),
+      notifications: notifications.map((n) => ({
+        id: n.id,
+        category: n.category,
+        title: n.title,
+        body: n.body,
+        readAt: n.readAt?.toISOString() ?? null,
+        createdAt: n.createdAt.toISOString(),
+      })),
+      unreadNotificationsCount: notifications.filter((n) => !n.readAt).length,
+      summary: {
+        applicationStatus: profile.verificationStatus,
+        profileStatus: profile.profileStatus,
+        publicListingActive:
+          profile.verificationStatus === AdvocateVerificationStatus.VERIFIED_FOR_PLATFORM_PROFILE &&
+          profile.profileStatus === AdvocateProfileStatus.ACTIVE &&
+          profile.publicListingEnabled &&
+          profile.user.accountStatus === AccountStatus.ACTIVE,
+        progressPercent: Math.min(100, progressPoints),
+        totalUploaded: credentialDocs.length,
+        verifiedCount,
+        pendingCount,
+        replacementRequiredCount,
+        rejectedCount,
+        canSubmit: readiness.canSubmit,
+        missingForSubmission: readiness.missing,
+        timeline,
+      },
+      requirements: ADVOCATE_VERIFICATION_REQUIREMENTS,
     };
   }
 
@@ -1130,18 +1545,112 @@ export class AdvocatesService {
       });
     }
 
-    const updated = await this.prisma.advocateProfile.update({
+    const normalizedAreas = dto.practiceAreas
+      ? Array.from(new Set(dto.practiceAreas.map((s) => s.trim()).filter(Boolean)))
+      : existing.practiceAreas;
+    const primaryArea =
+      dto.primaryPracticeArea !== undefined
+        ? dto.primaryPracticeArea.trim() || null
+        : existing.primaryPracticeArea;
+    const mergedAreas =
+      primaryArea && !normalizedAreas.includes(primaryArea)
+        ? [primaryArea, ...normalizedAreas]
+        : normalizedAreas;
+
+    await this.prisma.advocateProfile.update({
       where: { userId },
       data: {
         publicDisplayName: dto.publicDisplayName.trim(),
-        professionalBio: dto.professionalBio?.trim() ?? existing.professionalBio,
-        yearsOfExperience: dto.yearsOfExperience ?? existing.yearsOfExperience,
+        fullLegalName:
+          dto.fullLegalName !== undefined
+            ? dto.fullLegalName.trim() || null
+            : existing.fullLegalName,
+        dateOfBirth:
+          dto.dateOfBirth !== undefined ? dto.dateOfBirth.trim() || null : existing.dateOfBirth,
+        mobileNumber:
+          dto.mobileNumber !== undefined ? dto.mobileNumber.trim() || null : existing.mobileNumber,
+        residentialAddress:
+          dto.residentialAddress !== undefined
+            ? dto.residentialAddress.trim() || null
+            : existing.residentialAddress,
+        officeAddress:
+          dto.officeAddress !== undefined
+            ? dto.officeAddress.trim() || null
+            : existing.officeAddress,
+        officeCity:
+          dto.officeCity !== undefined ? dto.officeCity.trim() || null : existing.officeCity,
+        officeStateCode:
+          dto.officeStateCode !== undefined
+            ? dto.officeStateCode.trim() || null
+            : existing.officeStateCode,
+        pinCode: dto.pinCode !== undefined ? dto.pinCode.trim() || null : existing.pinCode,
+
+        lawDegree:
+          dto.lawDegree !== undefined ? dto.lawDegree.trim() || 'LL.B.' : existing.lawDegree,
+        llbCourseType: dto.llbCourseType ?? existing.llbCourseType,
+        universityName:
+          dto.universityName !== undefined
+            ? dto.universityName.trim() || null
+            : existing.universityName,
+        collegeName:
+          dto.collegeName !== undefined ? dto.collegeName.trim() || null : existing.collegeName,
+        admissionYear:
+          dto.admissionYear !== undefined ? dto.admissionYear : existing.admissionYear,
+        passingYear: dto.passingYear !== undefined ? dto.passingYear : existing.passingYear,
+        degreeRegistrationNumber:
+          dto.degreeRegistrationNumber !== undefined
+            ? dto.degreeRegistrationNumber.trim() || null
+            : existing.degreeRegistrationNumber,
+
+        stateBarCouncil:
+          dto.stateBarCouncil !== undefined
+            ? dto.stateBarCouncil.trim() || null
+            : existing.stateBarCouncil,
+        enrollmentDate:
+          dto.enrollmentDate !== undefined
+            ? dto.enrollmentDate.trim() || null
+            : existing.enrollmentDate,
+        enrollmentYear:
+          dto.enrollmentYear !== undefined ? dto.enrollmentYear : existing.enrollmentYear,
+        currentPlaceOfPractice:
+          dto.currentPlaceOfPractice !== undefined
+            ? dto.currentPlaceOfPractice.trim() || null
+            : existing.currentPlaceOfPractice,
+        aibeStatus: dto.aibeStatus ?? existing.aibeStatus,
+        aibeRollNumber:
+          dto.aibeRollNumber !== undefined
+            ? dto.aibeRollNumber.trim() || null
+            : existing.aibeRollNumber,
+        copStatus: dto.copStatus ?? existing.copStatus,
+        copDetails:
+          dto.copDetails !== undefined ? dto.copDetails.trim() || null : existing.copDetails,
+
+        professionalBio:
+          dto.professionalBio !== undefined
+            ? dto.professionalBio.trim() || null
+            : existing.professionalBio,
+        yearsOfExperience:
+          dto.yearsOfExperience !== undefined ? dto.yearsOfExperience : existing.yearsOfExperience,
+        primaryPracticeArea: primaryArea,
         primaryLanguage: dto.primaryLanguage ?? existing.primaryLanguage,
-        languages: dto.languages ?? existing.languages,
-        practiceAreas: dto.practiceAreas ?? existing.practiceAreas,
-        courtsOfPractice: dto.courtsOfPractice ?? existing.courtsOfPractice,
-        officeCity: dto.officeCity?.trim() ?? existing.officeCity,
-        officeStateCode: dto.officeStateCode?.trim() ?? existing.officeStateCode,
+        languages: dto.languages
+          ? Array.from(new Set(dto.languages.map((s) => s.trim()).filter(Boolean)))
+          : existing.languages,
+        practiceAreas: mergedAreas,
+        courtsOfPractice: dto.courtsOfPractice
+          ? Array.from(new Set(dto.courtsOfPractice.map((s) => s.trim()).filter(Boolean)))
+          : existing.courtsOfPractice,
+        lawFirmName:
+          dto.lawFirmName !== undefined ? dto.lawFirmName.trim() || null : existing.lawFirmName,
+        consultationFeeInr:
+          dto.consultationFeeInr !== undefined
+            ? dto.consultationFeeInr
+            : existing.consultationFeeInr,
+        onlineConsultationEnabled:
+          dto.onlineConsultationEnabled ?? existing.onlineConsultationEnabled,
+        inPersonConsultationEnabled:
+          dto.inPersonConsultationEnabled ?? existing.inPersonConsultationEnabled,
+        publicListingEnabled: dto.publicListingEnabled ?? existing.publicListingEnabled,
         availabilityStatus: dto.availabilityStatus ?? existing.availabilityStatus,
       },
     });
@@ -1151,17 +1660,352 @@ export class AdvocatesService {
       actorRoleSnapshot: 'ADVOCATE',
       action: 'ADVOCATE_PROFILE_UPDATED',
       resourceType: 'advocate_profile',
-      resourceId: updated.id,
+      resourceId: existing.id,
       outcome: 'SUCCESS',
       requestId: (req as AuthenticatedRequest).requestId,
       ip: getClientIp(req),
     });
 
-    return updated;
+    return this.getOwnAdvocateProfile(userId);
+  }
+
+  async uploadVerificationDocument(
+    userId: string,
+    documentTypeRaw: string,
+    file: Express.Multer.File | undefined,
+    req: Request,
+  ) {
+    const docType = documentTypeRaw as AdvocateDocumentType;
+    const requirement = getRequirementByType(docType);
+    if (!requirement) {
+      throw new BadRequestException({
+        code: 'INVALID_DOCUMENT_TYPE',
+        message: 'Unsupported verification document category.',
+      });
+    }
+
+    if (!file || !file.buffer || file.buffer.length === 0) {
+      throw new BadRequestException({
+        code: 'EMPTY_FILE',
+        message: 'Please select a non-empty file to upload.',
+      });
+    }
+
+    if (file.size > requirement.maxBytes) {
+      const mb = Math.round(requirement.maxBytes / (1024 * 1024));
+      throw new BadRequestException({
+        code: 'FILE_TOO_LARGE',
+        message: `${requirement.label} exceeds the ${mb} MB limit.`,
+      });
+    }
+
+    const safeName = sanitizeAttachmentName(file.originalname || `${docType.toLowerCase()}.pdf`);
+    const ext = path.extname(safeName).toLowerCase();
+    if (BLOCKED_EXTENSIONS.has(ext)) {
+      throw new BadRequestException({
+        code: 'BLOCKED_FILE_TYPE',
+        message: 'Executable or script files are strictly prohibited.',
+      });
+    }
+
+    let storedExt = 'pdf';
+    let verifiedMime = 'application/pdf';
+
+    if (requirement.allowedFormat === 'PDF') {
+      const mimeOk =
+        file.mimetype === 'application/pdf' ||
+        file.mimetype === 'application/x-pdf' ||
+        file.mimetype === 'application/octet-stream';
+      if (ext !== '.pdf' || !mimeOk || !isValidPdfBuffer(file.buffer)) {
+        throw new BadRequestException({
+          code: 'INVALID_PDF_FILE',
+          message: `${requirement.label} must be a genuine PDF document (.pdf with valid PDF header).`,
+        });
+      }
+      storedExt = 'pdf';
+      verifiedMime = 'application/pdf';
+    } else {
+      const detectedImg = detectImageExtensionFromMagic(file.buffer);
+      if (!detectedImg) {
+        throw new BadRequestException({
+          code: 'INVALID_IMAGE_FILE',
+          message: 'Profile photograph must be a valid PNG, JPG, or WEBP image.',
+        });
+      }
+      storedExt = detectedImg;
+      verifiedMime =
+        detectedImg === 'png'
+          ? 'image/png'
+          : detectedImg === 'webp'
+            ? 'image/webp'
+            : 'image/jpeg';
+    }
+
+    const profile = await this.prisma.advocateProfile.findUnique({
+      where: { userId },
+      include: {
+        verificationApplications: { orderBy: { createdAt: 'desc' }, take: 1 },
+      },
+    });
+    if (!profile) {
+      throw new NotFoundException({
+        code: 'PROFILE_NOT_FOUND',
+        message: 'Advocate profile not found.',
+      });
+    }
+
+    const prevDocs = await this.prisma.advocateVerificationDocument.findMany({
+      where: { advocateProfileId: profile.id, documentType: docType },
+      orderBy: { version: 'desc' },
+    });
+    const currentExisting = prevDocs.find((d) => d.isCurrent);
+    if (
+      currentExisting &&
+      currentExisting.status === AdvocateDocumentReviewStatus.VERIFIED &&
+      requirement.required
+    ) {
+      throw new BadRequestException({
+        code: 'DOCUMENT_ALREADY_VERIFIED',
+        message: `${requirement.label} is already verified by Admin and cannot be replaced unless re-verification is requested.`,
+      });
+    }
+
+    const nextVersion = (prevDocs[0]?.version ?? 0) + 1;
+    const docId = crypto.randomUUID();
+    const sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
+
+    const dir = path.join(VERIFICATION_DOCS_ROOT, profile.id);
+    await fs.mkdir(dir, { recursive: true });
+    const storagePath = path.join(dir, `${docId}.${storedExt}`);
+    await fs.writeFile(storagePath, file.buffer);
+
+    const latestAppId = profile.verificationApplications[0]?.id ?? null;
+
+    const created = await this.prisma.$transaction(async (tx) => {
+      if (currentExisting) {
+        await tx.advocateVerificationDocument.updateMany({
+          where: {
+            advocateProfileId: profile.id,
+            documentType: docType,
+            isCurrent: true,
+          },
+          data: { isCurrent: false },
+        });
+      }
+
+      return tx.advocateVerificationDocument.create({
+        data: {
+          id: docId,
+          advocateProfileId: profile.id,
+          applicationId: latestAppId,
+          documentType: docType,
+          fileName: safeName,
+          mimeType: verifiedMime,
+          sizeBytes: file.size,
+          sha256,
+          storagePath,
+          version: nextVersion,
+          isCurrent: true,
+          status: AdvocateDocumentReviewStatus.UPLOADED,
+        },
+      });
+    });
+
+    await this.audit.record({
+      actorUserId: userId,
+      actorRoleSnapshot: 'ADVOCATE',
+      action:
+        nextVersion > 1 ? 'ADVOCATE_DOCUMENT_REPLACED' : 'ADVOCATE_DOCUMENT_UPLOADED',
+      resourceType: 'advocate_verification_document',
+      resourceId: created.id,
+      outcome: 'SUCCESS',
+      requestId: (req as AuthenticatedRequest).requestId,
+      ip: getClientIp(req),
+      metadata: {
+        documentType: docType,
+        version: nextVersion,
+        sizeBytes: created.sizeBytes,
+      },
+    });
+
+    return {
+      id: created.id,
+      documentType: created.documentType,
+      fileName: created.fileName,
+      mimeType: created.mimeType,
+      sizeBytes: created.sizeBytes,
+      version: created.version,
+      isCurrent: created.isCurrent,
+      status: created.status,
+      adminRemark: created.adminRemark,
+      reviewedAt: null,
+      uploadedAt: created.createdAt.toISOString(),
+    };
+  }
+
+  async deleteOwnVerificationDocument(userId: string, docId: string, req: Request) {
+    const profile = await this.prisma.advocateProfile.findUnique({ where: { userId } });
+    if (!profile) {
+      throw new NotFoundException({
+        code: 'PROFILE_NOT_FOUND',
+        message: 'Advocate profile not found.',
+      });
+    }
+
+    const doc = await this.prisma.advocateVerificationDocument.findFirst({
+      where: { id: docId, advocateProfileId: profile.id, isCurrent: true },
+    });
+    if (!doc) {
+      throw new NotFoundException({
+        code: 'DOCUMENT_NOT_FOUND',
+        message: 'Document not found.',
+      });
+    }
+
+    if (doc.status === AdvocateDocumentReviewStatus.VERIFIED) {
+      throw new BadRequestException({
+        code: 'CANNOT_DELETE_VERIFIED_DOCUMENT',
+        message: 'Verified credentials cannot be deleted directly.',
+      });
+    }
+
+    await this.prisma.advocateVerificationDocument.delete({ where: { id: doc.id } });
+    await fs.unlink(doc.storagePath).catch(() => {});
+
+    await this.audit.record({
+      actorUserId: userId,
+      actorRoleSnapshot: 'ADVOCATE',
+      action: 'ADVOCATE_DOCUMENT_DELETED',
+      resourceType: 'advocate_verification_document',
+      resourceId: doc.id,
+      outcome: 'SUCCESS',
+      requestId: (req as AuthenticatedRequest).requestId,
+      ip: getClientIp(req),
+      metadata: { documentType: doc.documentType },
+    });
+
+    return { deleted: true, id: doc.id };
+  }
+
+  async createSignedDocumentAccess(
+    docId: string,
+    actorUserId: string,
+    actorRole: 'ADVOCATE' | 'ADMIN',
+  ) {
+    const doc = await this.prisma.advocateVerificationDocument.findUnique({
+      where: { id: docId },
+      include: { advocateProfile: { select: { userId: true } } },
+    });
+    if (!doc) {
+      throw new NotFoundException({
+        code: 'DOCUMENT_NOT_FOUND',
+        message: 'Verification document not found.',
+      });
+    }
+    if (actorRole !== 'ADMIN' && doc.advocateProfile.userId !== actorUserId) {
+      throw new ForbiddenException({
+        code: 'ACCESS_DENIED',
+        message: 'You are not authorized to access this confidential document.',
+      });
+    }
+
+    const signed = signDocumentAccessToken({ docId: doc.id, userId: actorUserId, role: actorRole });
+    return {
+      documentId: doc.id,
+      fileName: doc.fileName,
+      mimeType: doc.mimeType,
+      expiresAt: signed.expiresAt,
+      previewUrl: `/api/v1/advocate-documents/${doc.id}/file?token=${encodeURIComponent(signed.token)}`,
+      downloadUrl: `/api/v1/advocate-documents/${doc.id}/file?token=${encodeURIComponent(signed.token)}&download=1`,
+    };
+  }
+
+  async streamSignedVerificationDocument(docId: string, token: string, req: Request) {
+    const payload = verifyDocumentAccessToken(token);
+    if (!payload || payload.docId !== docId) {
+      throw new ForbiddenException({
+        code: 'INVALID_OR_EXPIRED_DOCUMENT_TOKEN',
+        message: 'Document access link has expired or is invalid. Please request a fresh preview.',
+      });
+    }
+
+    const [doc, actor] = await Promise.all([
+      this.prisma.advocateVerificationDocument.findUnique({
+        where: { id: docId },
+        include: { advocateProfile: { select: { userId: true } } },
+      }),
+      this.prisma.user.findUnique({
+        where: { id: payload.userId },
+        include: {
+          roleAssignments: { where: { revokedAt: null }, include: { role: true } },
+        },
+      }),
+    ]);
+
+    if (!doc || !actor || actor.accountStatus !== AccountStatus.ACTIVE) {
+      throw new ForbiddenException({
+        code: 'ACCESS_DENIED',
+        message: 'Unauthorized document access.',
+      });
+    }
+
+    const roles = actor.roleAssignments.map((r) => r.role.code);
+    const isAdmin = payload.role === 'ADMIN' && roles.includes('ADMIN');
+    const isOwner = payload.role === 'ADVOCATE' && doc.advocateProfile.userId === actor.id;
+    if (!isAdmin && !isOwner) {
+      throw new ForbiddenException({
+        code: 'ACCESS_DENIED',
+        message: 'You do not have permission to view this confidential document.',
+      });
+    }
+
+    let data: Buffer;
+    try {
+      data = await fs.readFile(doc.storagePath);
+    } catch {
+      throw new NotFoundException({
+        code: 'FILE_MISSING',
+        message: 'Stored verification file could not be read.',
+      });
+    }
+
+    if (isAdmin) {
+      await this.audit.record({
+        actorUserId: actor.id,
+        actorRoleSnapshot: 'ADMIN',
+        action: 'ADMIN_VIEWED_VERIFICATION_DOCUMENT',
+        resourceType: 'advocate_verification_document',
+        resourceId: doc.id,
+        outcome: 'SUCCESS',
+        requestId: (req as AuthenticatedRequest).requestId,
+        ip: getClientIp(req),
+        metadata: { documentType: doc.documentType },
+      });
+    }
+
+    return {
+      data,
+      fileName: doc.fileName,
+      mimeType: doc.mimeType,
+    };
+  }
+
+  async markAdvocateNotificationsRead(userId: string) {
+    await this.prisma.advocateNotification.updateMany({
+      where: { userId, readAt: null },
+      data: { readAt: new Date() },
+    });
+    return { updated: true };
   }
 
   async submitVerification(userId: string, dto: SubmitVerificationDto, req: Request) {
-    const profile = await this.prisma.advocateProfile.findUnique({ where: { userId } });
+    const profile = await this.prisma.advocateProfile.findUnique({
+      where: { userId },
+      include: {
+        verificationApplications: { orderBy: { createdAt: 'desc' }, take: 5 },
+        documents: { where: { isCurrent: true } },
+      },
+    });
     if (!profile) {
       throw new NotFoundException({
         code: 'PROFILE_NOT_FOUND',
@@ -1177,79 +2021,565 @@ export class AdvocatesService {
       });
     }
 
-    const encryptedEnrollment = encryptSecret(dto.enrollmentNumber.trim(), encKey);
-    const mask = maskEnrollment(dto.enrollmentNumber);
+    const prevApp = profile.verificationApplications[0] ?? null;
+    const rawEnrollment = dto.enrollmentNumber?.trim();
+    if (!rawEnrollment && !prevApp?.enrollmentNumberCipher) {
+      throw new BadRequestException({
+        code: 'ENROLLMENT_REQUIRED',
+        message: 'Advocate Enrollment Number is required to submit verification.',
+      });
+    }
 
-    const [application] = await this.prisma.$transaction([
-      this.prisma.advocateVerificationApplication.create({
+    const credentialDocs = profile.documents.filter(
+      (d) => d.documentType !== AdvocateDocumentType.PROFILE_PHOTO,
+    );
+    const readiness = this.evaluateSubmissionReadiness(
+      { ...profile, stateBarCouncil: dto.stateBarCouncil.trim() },
+      credentialDocs,
+      Boolean(rawEnrollment || prevApp?.enrollmentDisplayMask),
+    );
+    if (!readiness.canSubmit) {
+      throw new BadRequestException({
+        code: 'INCOMPLETE_VERIFICATION_APPLICATION',
+        message: `Complete all required items before submitting: ${readiness.missing.join('; ')}.`,
+      });
+    }
+
+    const encryptedEnrollment = rawEnrollment
+      ? encryptSecret(rawEnrollment, encKey)
+      : prevApp!.enrollmentNumberCipher;
+    const mask = rawEnrollment ? maskEnrollment(rawEnrollment) : prevApp!.enrollmentDisplayMask;
+
+    const isResubmission = Boolean(
+      prevApp &&
+        (prevApp.status === AdvocateVerificationStatus.ADDITIONAL_INFORMATION_REQUIRED ||
+          prevApp.status === AdvocateVerificationStatus.REJECTED),
+    );
+    const nextStatus = isResubmission
+      ? AdvocateVerificationStatus.RESUBMITTED
+      : AdvocateVerificationStatus.SUBMITTED;
+    const submissionNumber = (prevApp?.submissionNumber ?? 0) + 1;
+
+    const application = await this.prisma.$transaction(async (tx) => {
+      const app = await tx.advocateVerificationApplication.create({
         data: {
           advocateProfileId: profile.id,
+          submissionNumber,
           stateBarCouncil: dto.stateBarCouncil.trim(),
           enrollmentNumberCipher: encryptedEnrollment,
           enrollmentDisplayMask: mask,
-          enrollmentYear: dto.enrollmentYear ?? null,
-          status: AdvocateVerificationStatus.SUBMITTED,
+          enrollmentDate: dto.enrollmentDate?.trim() || profile.enrollmentDate || null,
+          enrollmentYear: dto.enrollmentYear ?? profile.enrollmentYear ?? null,
+          currentPlaceOfPractice:
+            dto.currentPlaceOfPractice?.trim() || profile.currentPlaceOfPractice || null,
+          aibeStatus: dto.aibeStatus || profile.aibeStatus || 'NOT_APPLICABLE',
+          aibeRollNumber: dto.aibeRollNumber?.trim() || profile.aibeRollNumber || null,
+          copStatus: dto.copStatus || profile.copStatus || 'NOT_APPLICABLE',
+          copDetails: dto.copDetails?.trim() || profile.copDetails || null,
+          status: nextStatus,
         },
-      }),
-      this.prisma.advocateProfile.update({
+      });
+
+      await tx.advocateVerificationDocument.updateMany({
+        where: { advocateProfileId: profile.id, isCurrent: true },
+        data: { applicationId: app.id },
+      });
+
+      await tx.advocateProfile.update({
         where: { id: profile.id },
         data: {
-          verificationStatus: AdvocateVerificationStatus.SUBMITTED,
+          stateBarCouncil: dto.stateBarCouncil.trim(),
+          enrollmentDate: dto.enrollmentDate?.trim() || profile.enrollmentDate || null,
+          enrollmentYear: dto.enrollmentYear ?? profile.enrollmentYear ?? null,
+          currentPlaceOfPractice:
+            dto.currentPlaceOfPractice?.trim() || profile.currentPlaceOfPractice || null,
+          aibeStatus: dto.aibeStatus || profile.aibeStatus || 'NOT_APPLICABLE',
+          aibeRollNumber: dto.aibeRollNumber?.trim() || profile.aibeRollNumber || null,
+          copStatus: dto.copStatus || profile.copStatus || 'NOT_APPLICABLE',
+          copDetails: dto.copDetails?.trim() || profile.copDetails || null,
+          verificationStatus: nextStatus,
           profileStatus: AdvocateProfileStatus.PENDING_REVIEW,
         },
-      }),
-    ]);
+      });
+
+      return app;
+    });
+
+    await this.createAdvocateNotification(
+      userId,
+      isResubmission ? 'Verification Application Resubmitted' : 'Verification Application Submitted',
+      isResubmission
+        ? `Submission #${submissionNumber} (${mask}) has been resubmitted to the Administrator for review.`
+        : `Your verification dossier (${mask}) has been submitted to the Administrator queue. Your public profile will activate once approved.`,
+    );
 
     await this.audit.record({
       actorUserId: userId,
       actorRoleSnapshot: 'ADVOCATE',
-      action: 'ADVOCATE_VERIFICATION_SUBMITTED',
+      action: isResubmission
+        ? 'ADVOCATE_VERIFICATION_RESUBMITTED'
+        : 'ADVOCATE_VERIFICATION_SUBMITTED',
       resourceType: 'advocate_verification_application',
       resourceId: application.id,
       outcome: 'SUCCESS',
       requestId: (req as AuthenticatedRequest).requestId,
       ip: getClientIp(req),
+      metadata: {
+        submissionNumber,
+        documentCount: credentialDocs.length,
+      },
     });
 
     return {
       applicationId: application.id,
+      submissionNumber: application.submissionNumber,
       status: application.status,
       enrollmentDisplayMask: application.enrollmentDisplayMask,
     };
   }
 
   // ── Admin Verification & Live Feature Flags ────────────────────────
-  async listAdminVerifications() {
+  async listAdminVerifications(filters?: { q?: string; status?: string }) {
+    const q = (filters?.q ?? '').trim().toLowerCase();
+    const statusFilter = (filters?.status ?? '').trim().toUpperCase();
+
     const apps = await this.prisma.advocateVerificationApplication.findMany({
       include: {
         advocateProfile: {
           select: {
             id: true,
             publicDisplayName: true,
+            fullLegalName: true,
             officeCity: true,
+            officeStateCode: true,
             practiceAreas: true,
             verificationStatus: true,
+            profileStatus: true,
             isDemoProfile: true,
+            user: { select: { email: true, accountStatus: true } },
+            documents: {
+              where: {
+                isCurrent: true,
+                documentType: { not: AdvocateDocumentType.PROFILE_PHOTO },
+              },
+              select: { id: true, documentType: true, status: true },
+            },
           },
         },
       },
       orderBy: { createdAt: 'desc' },
-      take: 100,
+      take: 150,
     });
 
-    return apps.map((a) => ({
-      id: a.id,
-      applicantName: a.advocateProfile.publicDisplayName,
-      officeCity: a.advocateProfile.officeCity,
-      practiceAreas: a.advocateProfile.practiceAreas,
-      stateBarCouncil: a.stateBarCouncil,
-      enrollmentRef: a.enrollmentDisplayMask,
-      enrollmentYear: a.enrollmentYear,
-      status: a.status,
-      decisionReason: a.decisionReason,
-      submittedAt: a.createdAt.toISOString(),
-      reviewedAt: a.reviewedAt?.toISOString() ?? null,
-    }));
+    return apps
+      .filter((a) => {
+        if (statusFilter && statusFilter !== 'ALL' && a.status !== statusFilter) return false;
+        if (q) {
+          const hay = [
+            a.advocateProfile.publicDisplayName,
+            a.advocateProfile.fullLegalName,
+            a.advocateProfile.user.email,
+            a.stateBarCouncil,
+            a.enrollmentDisplayMask,
+            a.advocateProfile.officeCity,
+          ]
+            .filter(Boolean)
+            .join(' ')
+            .toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      })
+      .map((a) => {
+        const docs = a.advocateProfile.documents;
+        return {
+          id: a.id,
+          advocateProfileId: a.advocateProfileId,
+          submissionNumber: a.submissionNumber,
+          applicantName: a.advocateProfile.publicDisplayName,
+          fullLegalName: a.advocateProfile.fullLegalName,
+          email: a.advocateProfile.user.email,
+          officeCity: a.advocateProfile.officeCity,
+          officeStateCode: a.advocateProfile.officeStateCode,
+          practiceAreas: a.advocateProfile.practiceAreas,
+          stateBarCouncil: a.stateBarCouncil,
+          enrollmentRef: a.enrollmentDisplayMask,
+          enrollmentYear: a.enrollmentYear,
+          status: a.status,
+          decisionReason: a.decisionReason,
+          submittedAt: a.createdAt.toISOString(),
+          reviewStartedAt: a.reviewStartedAt?.toISOString() ?? null,
+          reviewedAt: a.reviewedAt?.toISOString() ?? null,
+          documentsTotal: docs.length,
+          documentsVerified: docs.filter((d) => d.status === AdvocateDocumentReviewStatus.VERIFIED)
+            .length,
+          documentsActionRequired: docs.filter(
+            (d) =>
+              d.status === AdvocateDocumentReviewStatus.REJECTED ||
+              d.status === AdvocateDocumentReviewStatus.REPLACEMENT_REQUIRED,
+          ).length,
+        };
+      });
+  }
+
+  async getAdminVerificationDetail(applicationId: string) {
+    const app = await this.prisma.advocateVerificationApplication.findUnique({
+      where: { id: applicationId },
+      include: {
+        advocateProfile: {
+          include: {
+            user: {
+              select: {
+                id: true,
+                email: true,
+                displayName: true,
+                accountStatus: true,
+                createdAt: true,
+              },
+            },
+            documents: {
+              orderBy: [{ documentType: 'asc' }, { version: 'desc' }],
+            },
+            verificationApplications: {
+              orderBy: { createdAt: 'desc' },
+              take: 10,
+              select: {
+                id: true,
+                submissionNumber: true,
+                stateBarCouncil: true,
+                enrollmentDisplayMask: true,
+                status: true,
+                decisionReason: true,
+                createdAt: true,
+                reviewStartedAt: true,
+                reviewedAt: true,
+              },
+            },
+          },
+        },
+      },
+    });
+    if (!app) {
+      throw new NotFoundException({
+        code: 'APPLICATION_NOT_FOUND',
+        message: 'Verification application not found.',
+      });
+    }
+
+    const p = app.advocateProfile;
+    const relatedIds = [
+      app.id,
+      p.id,
+      ...p.documents.map((d) => d.id),
+      ...p.verificationApplications.map((a) => a.id),
+    ];
+
+    const auditHistory = await this.prisma.auditLog.findMany({
+      where: { resourceId: { in: relatedIds } },
+      orderBy: { createdAt: 'desc' },
+      take: 30,
+    });
+
+    const currentDocs = p.documents.filter((d) => d.isCurrent);
+    const hasVerifiedLlb = currentDocs.some(
+      (d) =>
+        (d.documentType === AdvocateDocumentType.LLB_DEGREE_CERTIFICATE ||
+          d.documentType === AdvocateDocumentType.LLB_PROVISIONAL_CERTIFICATE) &&
+        d.status === AdvocateDocumentReviewStatus.VERIFIED,
+    );
+    const hasVerifiedBar = currentDocs.some(
+      (d) =>
+        d.documentType === AdvocateDocumentType.BAR_COUNCIL_ENROLLMENT_CERTIFICATE &&
+        d.status === AdvocateDocumentReviewStatus.VERIFIED,
+    );
+    const hasUnresolvedBadDoc = currentDocs.some(
+      (d) =>
+        d.status === AdvocateDocumentReviewStatus.REJECTED ||
+        d.status === AdvocateDocumentReviewStatus.REPLACEMENT_REQUIRED,
+    );
+
+    return {
+      id: app.id,
+      advocateProfileId: p.id,
+      submissionNumber: app.submissionNumber,
+      status: app.status,
+      decisionReason: app.decisionReason,
+      submittedAt: app.createdAt.toISOString(),
+      reviewStartedAt: app.reviewStartedAt?.toISOString() ?? null,
+      reviewedAt: app.reviewedAt?.toISOString() ?? null,
+      approvalReadiness: {
+        canApprove:
+          hasVerifiedLlb &&
+          hasVerifiedBar &&
+          !hasUnresolvedBadDoc &&
+          p.user.accountStatus === AccountStatus.ACTIVE,
+        hasVerifiedLlb,
+        hasVerifiedBar,
+        hasUnresolvedBadDoc,
+        accountActive: p.user.accountStatus === AccountStatus.ACTIVE,
+      },
+      personal: {
+        fullLegalName: p.fullLegalName || p.user.displayName,
+        publicDisplayName: p.publicDisplayName,
+        email: p.user.email,
+        mobileNumber: p.mobileNumber,
+        dateOfBirth: p.dateOfBirth,
+        residentialAddress: p.residentialAddress,
+        officeAddress: p.officeAddress,
+        officeCity: p.officeCity,
+        officeStateCode: p.officeStateCode,
+        pinCode: p.pinCode,
+        accountStatus: p.user.accountStatus,
+      },
+      education: {
+        lawDegree: p.lawDegree || 'LL.B.',
+        llbCourseType: p.llbCourseType,
+        universityName: p.universityName,
+        collegeName: p.collegeName,
+        admissionYear: p.admissionYear,
+        passingYear: p.passingYear,
+        degreeRegistrationNumber: p.degreeRegistrationNumber,
+      },
+      barCouncil: {
+        stateBarCouncil: app.stateBarCouncil,
+        enrollmentDisplayMask: app.enrollmentDisplayMask,
+        enrollmentDate: app.enrollmentDate || p.enrollmentDate,
+        enrollmentYear: app.enrollmentYear ?? p.enrollmentYear,
+        currentPlaceOfPractice: app.currentPlaceOfPractice || p.currentPlaceOfPractice,
+        aibeStatus: app.aibeStatus || p.aibeStatus,
+        aibeRollNumber: app.aibeRollNumber || p.aibeRollNumber,
+        copStatus: app.copStatus || p.copStatus,
+        copDetails: app.copDetails || p.copDetails,
+      },
+      professional: {
+        yearsOfExperience: p.yearsOfExperience,
+        primaryPracticeArea: p.primaryPracticeArea,
+        practiceAreas: p.practiceAreas,
+        courtsOfPractice: p.courtsOfPractice,
+        languages: p.languages,
+        professionalBio: p.professionalBio,
+        lawFirmName: p.lawFirmName,
+        consultationFeeInr: p.consultationFeeInr,
+        onlineConsultationEnabled: p.onlineConsultationEnabled,
+        inPersonConsultationEnabled: p.inPersonConsultationEnabled,
+        availabilityStatus: p.availabilityStatus,
+        publicListingEnabled: p.publicListingEnabled,
+        profileStatus: p.profileStatus,
+      },
+      documents: p.documents.map((d) => ({
+        id: d.id,
+        documentType: d.documentType,
+        fileName: d.fileName,
+        mimeType: d.mimeType,
+        sizeBytes: d.sizeBytes,
+        version: d.version,
+        isCurrent: d.isCurrent,
+        status: d.status,
+        adminRemark: d.adminRemark,
+        uploadedAt: d.createdAt.toISOString(),
+        reviewedAt: d.reviewedAt?.toISOString() ?? null,
+      })),
+      applicationHistory: p.verificationApplications.map((a) => ({
+        id: a.id,
+        submissionNumber: a.submissionNumber,
+        stateBarCouncil: a.stateBarCouncil,
+        enrollmentDisplayMask: a.enrollmentDisplayMask,
+        status: a.status,
+        decisionReason: a.decisionReason,
+        createdAt: a.createdAt.toISOString(),
+        reviewedAt: a.reviewedAt?.toISOString() ?? null,
+      })),
+      auditHistory: auditHistory.map((l) => ({
+        id: l.id,
+        action: l.action,
+        actorRoleSnapshot: l.actorRoleSnapshot,
+        outcome: l.outcome,
+        reasonCode: l.reasonCode,
+        createdAt: l.createdAt.toISOString(),
+      })),
+    };
+  }
+
+  async startAdminReview(applicationId: string, adminUserId: string, req: Request) {
+    const app = await this.prisma.advocateVerificationApplication.findUnique({
+      where: { id: applicationId },
+      include: { advocateProfile: { select: { id: true, userId: true } } },
+    });
+    if (!app) {
+      throw new NotFoundException({
+        code: 'APPLICATION_NOT_FOUND',
+        message: 'Verification application not found.',
+      });
+    }
+
+    const now = new Date();
+    await this.prisma.$transaction([
+      this.prisma.advocateVerificationApplication.update({
+        where: { id: app.id },
+        data: {
+          status: AdvocateVerificationStatus.UNDER_REVIEW,
+          reviewStartedAt: app.reviewStartedAt ?? now,
+          reviewedByUserId: adminUserId,
+        },
+      }),
+      this.prisma.advocateProfile.update({
+        where: { id: app.advocateProfileId },
+        data: { verificationStatus: AdvocateVerificationStatus.UNDER_REVIEW },
+      }),
+      this.prisma.advocateVerificationDocument.updateMany({
+        where: {
+          advocateProfileId: app.advocateProfileId,
+          isCurrent: true,
+          status: AdvocateDocumentReviewStatus.UPLOADED,
+        },
+        data: { status: AdvocateDocumentReviewStatus.UNDER_REVIEW },
+      }),
+    ]);
+
+    await this.createAdvocateNotification(
+      app.advocateProfile.userId,
+      'Admin Review Started',
+      'An administrator has begun reviewing your uploaded credentials and Bar Council details.',
+    );
+
+    await this.audit.record({
+      actorUserId: adminUserId,
+      actorRoleSnapshot: 'ADMIN',
+      action: 'ADVOCATE_VERIFICATION_REVIEW_STARTED',
+      resourceType: 'advocate_verification_application',
+      resourceId: app.id,
+      outcome: 'SUCCESS',
+      requestId: (req as AuthenticatedRequest).requestId,
+      ip: getClientIp(req),
+    });
+
+    return { id: app.id, status: AdvocateVerificationStatus.UNDER_REVIEW };
+  }
+
+  async reviewVerificationDocument(
+    applicationId: string,
+    docId: string,
+    adminUserId: string,
+    dto: AdminDocumentReviewDto,
+    req: Request,
+  ) {
+    const app = await this.prisma.advocateVerificationApplication.findUnique({
+      where: { id: applicationId },
+      include: { advocateProfile: { select: { id: true, userId: true } } },
+    });
+    if (!app) {
+      throw new NotFoundException({
+        code: 'APPLICATION_NOT_FOUND',
+        message: 'Verification application not found.',
+      });
+    }
+
+    const doc = await this.prisma.advocateVerificationDocument.findFirst({
+      where: { id: docId, advocateProfileId: app.advocateProfileId, isCurrent: true },
+    });
+    if (!doc) {
+      throw new NotFoundException({
+        code: 'DOCUMENT_NOT_FOUND',
+        message: 'Document not found for this applicant.',
+      });
+    }
+
+    const remark = dto.remark?.trim() || null;
+    if (
+      (dto.status === 'REJECTED' || dto.status === 'REPLACEMENT_REQUIRED') &&
+      (!remark || remark.length < 5)
+    ) {
+      throw new BadRequestException({
+        code: 'REMARK_REQUIRED',
+        message:
+          'Provide a clear Admin Remark (at least 5 characters) when rejecting or requesting replacement.',
+      });
+    }
+
+    const now = new Date();
+    const updated = await this.prisma.$transaction(async (tx) => {
+      const nextDoc = await tx.advocateVerificationDocument.update({
+        where: { id: doc.id },
+        data: {
+          status: dto.status as AdvocateDocumentReviewStatus,
+          adminRemark: remark,
+          reviewedByUserId: adminUserId,
+          reviewedAt: now,
+        },
+      });
+
+      if (!app.reviewStartedAt) {
+        await tx.advocateVerificationApplication.update({
+          where: { id: app.id },
+          data: {
+            reviewStartedAt: now,
+            ...(app.status === AdvocateVerificationStatus.SUBMITTED ||
+            app.status === AdvocateVerificationStatus.RESUBMITTED
+              ? { status: AdvocateVerificationStatus.UNDER_REVIEW }
+              : {}),
+          },
+        });
+      }
+
+      if (dto.status === 'REPLACEMENT_REQUIRED' || dto.status === 'REJECTED') {
+        await tx.advocateVerificationApplication.update({
+          where: { id: app.id },
+          data: {
+            status: AdvocateVerificationStatus.ADDITIONAL_INFORMATION_REQUIRED,
+            decisionReason: remark,
+            reviewedByUserId: adminUserId,
+            reviewedAt: now,
+          },
+        });
+        await tx.advocateProfile.update({
+          where: { id: app.advocateProfileId },
+          data: {
+            verificationStatus: AdvocateVerificationStatus.ADDITIONAL_INFORMATION_REQUIRED,
+            profileStatus: AdvocateProfileStatus.PENDING_REVIEW,
+          },
+        });
+      }
+
+      return nextDoc;
+    });
+
+    const reqMeta = getRequirementByType(doc.documentType);
+    const label = reqMeta?.label || doc.documentType;
+    if (dto.status === 'REPLACEMENT_REQUIRED' || dto.status === 'REJECTED') {
+      await this.createAdvocateNotification(
+        app.advocateProfile.userId,
+        dto.status === 'REPLACEMENT_REQUIRED'
+          ? `Replacement Required: ${label}`
+          : `Document Rejected: ${label}`,
+        `Admin Remark: ${remark}. Please upload an updated PDF and resubmit your verification application.`,
+      );
+    } else if (dto.status === 'VERIFIED') {
+      await this.createAdvocateNotification(
+        app.advocateProfile.userId,
+        `Document Verified: ${label}`,
+        `${label} has been verified by the Administrator.`,
+      );
+    }
+
+    await this.audit.record({
+      actorUserId: adminUserId,
+      actorRoleSnapshot: 'ADMIN',
+      action: `ADVOCATE_DOCUMENT_${dto.status}`,
+      resourceType: 'advocate_verification_document',
+      resourceId: doc.id,
+      outcome: 'SUCCESS',
+      reasonCode: remark?.slice(0, 95) ?? dto.status,
+      requestId: (req as AuthenticatedRequest).requestId,
+      ip: getClientIp(req),
+      metadata: { documentType: doc.documentType, applicationId: app.id },
+    });
+
+    return {
+      id: updated.id,
+      status: updated.status,
+      adminRemark: updated.adminRemark,
+      reviewedAt: updated.reviewedAt?.toISOString() ?? null,
+    };
   }
 
   async decideVerification(
@@ -1260,6 +2590,14 @@ export class AdvocatesService {
   ) {
     const app = await this.prisma.advocateVerificationApplication.findUnique({
       where: { id: applicationId },
+      include: {
+        advocateProfile: {
+          include: {
+            user: { select: { id: true, accountStatus: true } },
+            documents: { where: { isCurrent: true } },
+          },
+        },
+      },
     });
     if (!app) {
       throw new NotFoundException({
@@ -1271,6 +2609,61 @@ export class AdvocatesService {
     const nextStatus = dto.status as AdvocateVerificationStatus;
     const isApproved = nextStatus === AdvocateVerificationStatus.VERIFIED_FOR_PLATFORM_PROFILE;
 
+    if (isApproved) {
+      if (app.advocateProfile.user.accountStatus !== AccountStatus.ACTIVE) {
+        throw new BadRequestException({
+          code: 'ACCOUNT_NOT_ACTIVE',
+          message: 'Cannot approve public listing for an inactive or suspended account.',
+        });
+      }
+
+      const docs = app.advocateProfile.documents.filter(
+        (d) => d.documentType !== AdvocateDocumentType.PROFILE_PHOTO,
+      );
+      const hasVerifiedLlb = docs.some(
+        (d) =>
+          (d.documentType === AdvocateDocumentType.LLB_DEGREE_CERTIFICATE ||
+            d.documentType === AdvocateDocumentType.LLB_PROVISIONAL_CERTIFICATE) &&
+          d.status === AdvocateDocumentReviewStatus.VERIFIED,
+      );
+      const hasVerifiedBar = docs.some(
+        (d) =>
+          d.documentType === AdvocateDocumentType.BAR_COUNCIL_ENROLLMENT_CERTIFICATE &&
+          d.status === AdvocateDocumentReviewStatus.VERIFIED,
+      );
+      const hasUnresolvedBadDoc = docs.some(
+        (d) =>
+          d.status === AdvocateDocumentReviewStatus.REJECTED ||
+          d.status === AdvocateDocumentReviewStatus.REPLACEMENT_REQUIRED,
+      );
+
+      if (!hasVerifiedLlb || !hasVerifiedBar || hasUnresolvedBadDoc) {
+        const reasons: string[] = [];
+        if (!hasVerifiedLlb) {
+          reasons.push('LL.B. Degree Certificate (or Provisional Certificate) must be verified');
+        }
+        if (!hasVerifiedBar) {
+          reasons.push('State Bar Council Enrollment Certificate must be verified');
+        }
+        if (hasUnresolvedBadDoc) {
+          reasons.push('resolve rejected or replacement-required documents first');
+        }
+        throw new BadRequestException({
+          code: 'REQUIRED_DOCUMENTS_NOT_VERIFIED',
+          message: `Cannot finalize approval yet: ${reasons.join('; ')}.`,
+        });
+      }
+    }
+
+    const now = new Date();
+    const nextProfileStatus = isApproved
+      ? app.advocateProfile.publicListingEnabled
+        ? AdvocateProfileStatus.ACTIVE
+        : AdvocateProfileStatus.HIDDEN
+      : nextStatus === AdvocateVerificationStatus.REJECTED
+        ? AdvocateProfileStatus.HIDDEN
+        : AdvocateProfileStatus.PENDING_REVIEW;
+
     const [updatedApp] = await this.prisma.$transaction([
       this.prisma.advocateVerificationApplication.update({
         where: { id: app.id },
@@ -1278,20 +2671,35 @@ export class AdvocatesService {
           status: nextStatus,
           decisionReason: dto.reason.trim(),
           reviewedByUserId: adminUserId,
-          reviewedAt: new Date(),
+          reviewStartedAt: app.reviewStartedAt ?? now,
+          reviewedAt: now,
         },
       }),
       this.prisma.advocateProfile.update({
         where: { id: app.advocateProfileId },
         data: {
           verificationStatus: nextStatus,
-          profileStatus: isApproved
-            ? AdvocateProfileStatus.ACTIVE
-            : AdvocateProfileStatus.PENDING_REVIEW,
-          verifiedAt: isApproved ? new Date() : null,
+          profileStatus: nextProfileStatus,
+          verifiedAt: isApproved ? now : null,
         },
       }),
     ]);
+
+    const notifTitle = isApproved
+      ? 'Verification Approved — Public Listing Activated'
+      : nextStatus === AdvocateVerificationStatus.REJECTED
+        ? 'Verification Application Rejected'
+        : nextStatus === AdvocateVerificationStatus.ADDITIONAL_INFORMATION_REQUIRED
+          ? 'Additional Documents / Corrections Required'
+          : 'Verification Status Updated';
+
+    await this.createAdvocateNotification(
+      app.advocateProfile.user.id,
+      notifTitle,
+      isApproved
+        ? `Congratulations! Your credentials have been verified. ${app.advocateProfile.publicListingEnabled ? 'Your public advocate listing is now active in the directory.' : 'Enable Public Listing in your profile when ready to go live.'} Admin Note: ${dto.reason.trim()}`
+        : `Admin Note: ${dto.reason.trim()}`,
+    );
 
     await this.audit.record({
       actorUserId: adminUserId,
@@ -1308,6 +2716,7 @@ export class AdvocatesService {
     return {
       id: updatedApp.id,
       status: updatedApp.status,
+      profileStatus: nextProfileStatus,
       reviewedAt: updatedApp.reviewedAt?.toISOString() ?? null,
     };
   }
@@ -1506,6 +2915,52 @@ export class AdvocateSelfController {
     return { success: true, data };
   }
 
+  @Post('documents')
+  @UseInterceptors(
+    FileInterceptor('file', {
+      limits: { fileSize: ADVOCATE_DOC_MAX_PDF_BYTES },
+    }),
+  )
+  async uploadDocument(
+    @Req() req: AuthenticatedRequest,
+    @UploadedFile() file: Express.Multer.File,
+    @Body('documentType') documentType: string,
+  ) {
+    const data = await this.advocates.uploadVerificationDocument(
+      req.principal!.userId,
+      documentType,
+      file,
+      req,
+    );
+    return { success: true, data };
+  }
+
+  @Delete('documents/:docId')
+  async deleteDocument(@Req() req: AuthenticatedRequest, @Param('docId') docId: string) {
+    const data = await this.advocates.deleteOwnVerificationDocument(
+      req.principal!.userId,
+      docId,
+      req,
+    );
+    return { success: true, data };
+  }
+
+  @Get('documents/:docId/token')
+  async documentToken(@Req() req: AuthenticatedRequest, @Param('docId') docId: string) {
+    const data = await this.advocates.createSignedDocumentAccess(
+      docId,
+      req.principal!.userId,
+      'ADVOCATE',
+    );
+    return { success: true, data };
+  }
+
+  @Patch('notifications/read')
+  async markNotificationsRead(@Req() req: AuthenticatedRequest) {
+    const data = await this.advocates.markAdvocateNotificationsRead(req.principal!.userId);
+    return { success: true, data };
+  }
+
   @Post('verification')
   async submitVerification(
     @Req() req: AuthenticatedRequest,
@@ -1516,6 +2971,32 @@ export class AdvocateSelfController {
   }
 }
 
+@Controller('advocate-documents')
+export class AdvocateDocumentsAccessController {
+  constructor(private readonly advocates: AdvocatesService) {}
+
+  @Get(':docId/file')
+  async serveSignedFile(
+    @Req() req: Request,
+    @Res() res: Response,
+    @Param('docId') docId: string,
+    @Query('token') token?: string,
+    @Query('download') download?: string,
+  ) {
+    const file = await this.advocates.streamSignedVerificationDocument(docId, token || '', req);
+    const disposition = download === '1' ? 'attachment' : 'inline';
+    res.setHeader('Content-Type', file.mimeType);
+    res.setHeader('Content-Length', String(file.data.length));
+    res.setHeader(
+      'Content-Disposition',
+      `${disposition}; filename="${file.fileName.replace(/"/g, '')}"`,
+    );
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
+    res.send(file.data);
+  }
+}
+
 @Controller('admin')
 @UseGuards(JwtCookieAuthGuard, RbacGuard)
 @RequireRoles('ADMIN')
@@ -1523,8 +3004,47 @@ export class AdminAdvocatesController {
   constructor(private readonly advocates: AdvocatesService) {}
 
   @Get('verifications')
-  async listVerifications() {
-    const data = await this.advocates.listAdminVerifications();
+  async listVerifications(@Query('q') q?: string, @Query('status') status?: string) {
+    const data = await this.advocates.listAdminVerifications({ q, status });
+    return { success: true, data };
+  }
+
+  @Get('verifications/:id')
+  async getVerificationDetail(@Param('id') id: string) {
+    const data = await this.advocates.getAdminVerificationDetail(id);
+    return { success: true, data };
+  }
+
+  @Patch('verifications/:id/start-review')
+  async startReview(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    const data = await this.advocates.startAdminReview(id, req.principal!.userId, req);
+    return { success: true, data };
+  }
+
+  @Patch('verifications/:id/documents/:docId')
+  async reviewDocument(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Param('docId') docId: string,
+    @Body() dto: AdminDocumentReviewDto,
+  ) {
+    const data = await this.advocates.reviewVerificationDocument(
+      id,
+      docId,
+      req.principal!.userId,
+      dto,
+      req,
+    );
+    return { success: true, data };
+  }
+
+  @Get('documents/:docId/token')
+  async adminDocumentToken(@Req() req: AuthenticatedRequest, @Param('docId') docId: string) {
+    const data = await this.advocates.createSignedDocumentAccess(
+      docId,
+      req.principal!.userId,
+      'ADMIN',
+    );
     return { success: true, data };
   }
 
@@ -1554,6 +3074,7 @@ export class AdminAdvocatesController {
     AdvocatesDirectoryController,
     ConversationsController,
     AdvocateSelfController,
+    AdvocateDocumentsAccessController,
     AdminAdvocatesController,
   ],
   providers: [AdvocatesService],

@@ -100,12 +100,15 @@ export class RealtimeService {
   attach(httpServer: HttpServer): Server {
     if (this.io) return this.io;
 
-    const webUrl = process.env.WEB_URL || 'http://localhost:3000';
-    const allowedOrigins = new Set([
-      webUrl,
-      'http://localhost:3000',
-      'http://127.0.0.1:3000',
-    ]);
+    const configuredOrigins = (process.env.WEB_URL || 'http://localhost:3000')
+      .split(',')
+      .map((o) => o.trim())
+      .filter(Boolean);
+    const allowedOrigins = new Set(configuredOrigins);
+    if (process.env.NODE_ENV !== 'production') {
+      allowedOrigins.add('http://localhost:3000');
+      allowedOrigins.add('http://127.0.0.1:3000');
+    }
 
     const io = new Server(httpServer, {
       cors: {

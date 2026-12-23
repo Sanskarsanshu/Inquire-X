@@ -83,10 +83,10 @@ export function AuthGuard({ requiredRole, loginPath, children }: AuthGuardProps)
           </p>
           <div className="flex justify-center gap-2 pt-2">
             <Link
-              href="/user/dashboard"
+              href={requiredRole === 'USER' ? '/' : '/portal'}
               className="rounded-full bg-[#111111] px-5 py-2 text-xs font-semibold text-white"
             >
-              Go to User Portal
+              {requiredRole === 'USER' ? 'Back to Home' : 'Portal Home'}
             </Link>
             <Link
               href={loginPath}

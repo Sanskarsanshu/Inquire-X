@@ -81,6 +81,7 @@ async function main() {
   const adminEmail = process.env.INITIAL_ADMIN_EMAIL?.trim().toLowerCase();
   const adminName = process.env.INITIAL_ADMIN_NAME?.trim() || 'Super Admin';
   const adminPassword = process.env.INITIAL_ADMIN_PASSWORD;
+  const resetMfa = process.argv.includes('--reset-mfa');
 
   if (adminEmail && adminPassword) {
     const passwordHash = await hashPassword(adminPassword);
@@ -91,6 +92,7 @@ async function main() {
         passwordHash,
         accountStatus: 'ACTIVE',
         emailVerifiedAt: new Date(),
+        ...(resetMfa ? { mfaEnabled: false, mfaSecretEncrypted: null } : {}),
       },
       create: {
         email: adminEmail,
@@ -103,24 +105,53 @@ async function main() {
       },
     });
 
+    // Enforce STRICT SINGLE-ADMIN policy: revoke ADMIN role from any other user
+    await prisma.userRoleAssignment.updateMany({
+      where: {
+        roleId: adminRoleId,
+        userId: { not: adminUser.id },
+        revokedAt: null,
+      },
+      data: { revokedAt: new Date() },
+    });
+
+    // Keep the single Admin strictly isolated to the ADMIN role
+    await prisma.userRoleAssignment.updateMany({
+      where: {
+        userId: adminUser.id,
+        roleId: { not: adminRoleId },
+        revokedAt: null,
+      },
+      data: { revokedAt: new Date() },
+    });
+
     await prisma.userRoleAssignment.upsert({
       where: { userId_roleId: { userId: adminUser.id, roleId: adminRoleId } },
       update: { revokedAt: null },
       create: { userId: adminUser.id, roleId: adminRoleId },
     });
 
+    if (resetMfa) {
+      await prisma.userSession.updateMany({
+        where: { userId: adminUser.id, revokedAt: null },
+        data: { revokedAt: new Date() },
+      });
+    }
+
     await prisma.auditLog.create({
       data: {
         actorUserId: adminUser.id,
         actorRoleSnapshot: 'SYSTEM_BOOTSTRAP',
-        action: 'INITIAL_ADMIN_BOOTSTRAPPED',
+        action: resetMfa ? 'ADMIN_MFA_RESET_AND_BOOTSTRAPPED' : 'INITIAL_ADMIN_BOOTSTRAPPED',
         resourceType: 'USER',
         resourceId: adminUser.id,
         outcome: 'SUCCESS',
       },
     });
 
-    console.log(`Initial Super Admin bootstrapped for ${adminEmail} (MFA enrollment enforced on first login).`);
+    console.log(
+      `Single Super Admin enforced for ${adminEmail} (all other ADMIN assignments revoked${resetMfa ? ', MFA & sessions reset for fresh QR enrollment' : ''}).`,
+    );
   } else {
     console.log('INITIAL_ADMIN_EMAIL / INITIAL_ADMIN_PASSWORD not set; skipped admin bootstrap.');
   }

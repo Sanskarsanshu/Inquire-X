@@ -42,6 +42,16 @@ export class RegisterDto {
   @IsString()
   @MaxLength(40)
   privacyPolicyVersion?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  officeCity?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(140)
+  stateBarCouncil?: string;
 }
 
 export class LoginDto {
@@ -93,6 +103,18 @@ export class ResetPasswordDto {
   newPassword: string;
 }
 
+export class ChangePasswordDto {
+  @IsString()
+  @MinLength(1)
+  @MaxLength(128)
+  currentPassword: string;
+
+  @IsString()
+  @MinLength(8)
+  @MaxLength(128)
+  newPassword: string;
+}
+
 export class VerifyEmailDto {
   @IsString()
   @Length(16, 256)
@@ -119,4 +141,33 @@ export class UpdateProfileDto {
   @IsString()
   @MaxLength(40)
   stateCode?: string;
+}
+
+export class DeactivateAccountDto {
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  password?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  reason?: string;
+}
+
+export class DeleteAccountDto {
+  @IsString()
+  @MinLength(4)
+  @MaxLength(32)
+  confirmation: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(128)
+  password?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(500)
+  reason?: string;
 }

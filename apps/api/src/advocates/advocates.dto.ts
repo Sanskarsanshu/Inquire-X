@@ -1,7 +1,9 @@
+import { AdvocateDocumentType } from '@prisma/client';
 import {
   ArrayMaxSize,
   IsArray,
   IsBoolean,
+  IsEnum,
   IsIn,
   IsInt,
   IsOptional,
@@ -18,39 +20,31 @@ export class UpdateAdvocateProfileDto {
   @MaxLength(160)
   publicDisplayName: string;
 
+  // Personal (private identity details — never exposed in public directory)
   @IsOptional()
   @IsString()
-  @MaxLength(1200)
-  professionalBio?: string;
-
-  @IsOptional()
-  @IsInt()
-  @Min(0)
-  @Max(70)
-  yearsOfExperience?: number;
+  @MaxLength(180)
+  fullLegalName?: string;
 
   @IsOptional()
   @IsString()
   @MaxLength(20)
-  primaryLanguage?: string;
+  dateOfBirth?: string;
 
   @IsOptional()
-  @IsArray()
-  @ArrayMaxSize(10)
-  @IsString({ each: true })
-  languages?: string[];
+  @IsString()
+  @MaxLength(24)
+  mobileNumber?: string;
 
   @IsOptional()
-  @IsArray()
-  @ArrayMaxSize(12)
-  @IsString({ each: true })
-  practiceAreas?: string[];
+  @IsString()
+  @MaxLength(400)
+  residentialAddress?: string;
 
   @IsOptional()
-  @IsArray()
-  @ArrayMaxSize(10)
-  @IsString({ each: true })
-  courtsOfPractice?: string[];
+  @IsString()
+  @MaxLength(400)
+  officeAddress?: string;
 
   @IsOptional()
   @IsString()
@@ -63,6 +57,151 @@ export class UpdateAdvocateProfileDto {
   officeStateCode?: string;
 
   @IsOptional()
+  @IsString()
+  @MaxLength(16)
+  pinCode?: string;
+
+  // Educational Qualifications
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  lawDegree?: string;
+
+  @IsOptional()
+  @IsIn(['THREE_YEAR', 'FIVE_YEAR_INTEGRATED'])
+  llbCourseType?: 'THREE_YEAR' | 'FIVE_YEAR_INTEGRATED';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  universityName?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(200)
+  collegeName?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1950)
+  @Max(2035)
+  admissionYear?: number;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1950)
+  @Max(2035)
+  passingYear?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  degreeRegistrationNumber?: string;
+
+  // Bar Council draft metadata
+  @IsOptional()
+  @IsString()
+  @MaxLength(160)
+  stateBarCouncil?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  enrollmentDate?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(1950)
+  @Max(2035)
+  enrollmentYear?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(180)
+  currentPlaceOfPractice?: string;
+
+  @IsOptional()
+  @IsIn(['PASSED', 'AWAITING_RESULT', 'NOT_APPLICABLE'])
+  aibeStatus?: 'PASSED' | 'AWAITING_RESULT' | 'NOT_APPLICABLE';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  aibeRollNumber?: string;
+
+  @IsOptional()
+  @IsIn(['ISSUED', 'PENDING', 'NOT_APPLICABLE'])
+  copStatus?: 'ISSUED' | 'PENDING' | 'NOT_APPLICABLE';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(240)
+  copDetails?: string;
+
+  // Professional Information
+  @IsOptional()
+  @IsString()
+  @MaxLength(2000)
+  professionalBio?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(70)
+  yearsOfExperience?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(100)
+  primaryPracticeArea?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  primaryLanguage?: string;
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(12)
+  @IsString({ each: true })
+  languages?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(15)
+  @IsString({ each: true })
+  practiceAreas?: string[];
+
+  @IsOptional()
+  @IsArray()
+  @ArrayMaxSize(12)
+  @IsString({ each: true })
+  courtsOfPractice?: string[];
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(180)
+  lawFirmName?: string;
+
+  @IsOptional()
+  @IsInt()
+  @Min(0)
+  @Max(500000)
+  consultationFeeInr?: number;
+
+  @IsOptional()
+  @IsBoolean()
+  onlineConsultationEnabled?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  inPersonConsultationEnabled?: boolean;
+
+  @IsOptional()
+  @IsBoolean()
+  publicListingEnabled?: boolean;
+
+  @IsOptional()
   @IsIn(['AVAILABLE', 'BY_APPOINTMENT', 'UNAVAILABLE'])
   availabilityStatus?: 'AVAILABLE' | 'BY_APPOINTMENT' | 'UNAVAILABLE';
 }
@@ -73,16 +212,60 @@ export class SubmitVerificationDto {
   @MaxLength(160)
   stateBarCouncil: string;
 
+  @IsOptional()
   @IsString()
   @MinLength(4)
   @MaxLength(80)
-  enrollmentNumber: string;
+  enrollmentNumber?: string;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(20)
+  enrollmentDate?: string;
 
   @IsOptional()
   @IsInt()
   @Min(1950)
-  @Max(2030)
+  @Max(2035)
   enrollmentYear?: number;
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(180)
+  currentPlaceOfPractice?: string;
+
+  @IsOptional()
+  @IsIn(['PASSED', 'AWAITING_RESULT', 'NOT_APPLICABLE'])
+  aibeStatus?: 'PASSED' | 'AWAITING_RESULT' | 'NOT_APPLICABLE';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(80)
+  aibeRollNumber?: string;
+
+  @IsOptional()
+  @IsIn(['ISSUED', 'PENDING', 'NOT_APPLICABLE'])
+  copStatus?: 'ISSUED' | 'PENDING' | 'NOT_APPLICABLE';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(240)
+  copDetails?: string;
+}
+
+export class UploadAdvocateDocumentDto {
+  @IsEnum(AdvocateDocumentType)
+  documentType: AdvocateDocumentType;
+}
+
+export class AdminDocumentReviewDto {
+  @IsIn(['UNDER_REVIEW', 'VERIFIED', 'REJECTED', 'REPLACEMENT_REQUIRED'])
+  status: 'UNDER_REVIEW' | 'VERIFIED' | 'REJECTED' | 'REPLACEMENT_REQUIRED';
+
+  @IsOptional()
+  @IsString()
+  @MaxLength(600)
+  remark?: string;
 }
 
 export class StartConversationDto {
