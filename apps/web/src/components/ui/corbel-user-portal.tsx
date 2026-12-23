@@ -353,10 +353,28 @@ export default function CorbelUserPortal({
           setActiveConvId(freshDraft.id);
         }
       }
+      const matterKey = `inquirex_matters_${authUser?.id || 'guest'}`;
+      const rawMatters = window.localStorage.getItem(matterKey);
+      if (rawMatters) {
+        const parsedMatters = JSON.parse(rawMatters) as UserMatter[];
+        if (Array.isArray(parsedMatters)) {
+          setMatters(parsedMatters.filter((m) => !m.id.startsWith('mat-demo-')));
+        }
+      }
     } catch {
       // ignore storage restrictions
     }
   }, [authUser?.id]);
+
+  // Persist real user-created matters locally per account
+  useEffect(() => {
+    try {
+      const matterKey = `inquirex_matters_${authUser?.id || 'guest'}`;
+      window.localStorage.setItem(matterKey, JSON.stringify(matters));
+    } catch {
+      // ignore quota errors
+    }
+  }, [matters, authUser?.id]);
 
   // Persist ONLY real (non-empty) AI chats locally per account
   useEffect(() => {

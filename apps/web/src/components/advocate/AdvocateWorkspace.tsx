@@ -117,61 +117,7 @@ interface AdvocateMatter {
   privateNote: string;
 }
 
-const INITIAL_MATTERS: AdvocateMatter[] = [
-  {
-    id: 'm-101',
-    referenceCode: 'IX-M-101',
-    title: 'Residential Sale Agreement & Milestone Dispute',
-    client: 'Aarav Mehta',
-    city: 'Bengaluru, KA',
-    category: 'Property / Tenancy',
-    stage: 'REVIEW',
-    updatedAt: 'Today',
-    docs: [
-      { name: 'Sale_Agreement_Draft.pdf', pages: 18 },
-      { name: 'Legal_Notice_Reply.pdf', pages: 5 },
-    ],
-    privateNote:
-      'Cross-check payment milestone dates on page 7 vs reply notice page 3. Keep internal strategy private.',
-  },
-  {
-    id: 'm-102',
-    referenceCode: 'IX-M-102',
-    title: 'Vendor Supply Contract & Indemnity Clause Review',
-    client: 'Priya Subramanian',
-    city: 'Mumbai, MH',
-    category: 'Commercial / Contract',
-    stage: 'DRAFTING',
-    updatedAt: 'Yesterday',
-    docs: [{ name: 'Master_Supply_Agreement.pdf', pages: 24 }],
-    privateNote:
-      'Clause 11.4 caps aggregate liability at 12 months fees; add consequential loss carve-out.',
-  },
-  {
-    id: 'm-103',
-    referenceCode: 'IX-M-103',
-    title: 'Security Deposit Recovery & Tenancy Notice',
-    client: 'Rohan Deshmukh',
-    city: 'Pune, MH',
-    category: 'Property / Tenancy',
-    stage: 'INTAKE',
-    updatedAt: '2 days ago',
-    docs: [{ name: 'Leave_and_License_2025.pdf', pages: 11 }],
-    privateNote: 'Verify notice period clause and bank transfer receipts before issuing demand notice.',
-  },
-  {
-    id: 'm-104',
-    referenceCode: 'IX-M-104',
-    title: 'Consumer Forum Deficiency Complaint (E-Commerce)',
-    client: 'Neha Verma',
-    city: 'New Delhi, DL',
-    category: 'Consumer',
-    stage: 'FILING',
-    updatedAt: '3 days ago',
-    docs: [{ name: 'Invoice_and_Escalation_Log.pdf', pages: 9 }],
-    privateNote: 'Ready for e-Daakhil filing under Consumer Protection Act, 2019.',
-  },
-];
+const INITIAL_MATTERS: AdvocateMatter[] = [];
 
 const STORAGE_ADV_THEME = 'inquirex_advocate_bjork_theme';
 const STORAGE_ADV_PALETTE = 'inquirex_advocate_bjork_palette';
@@ -245,8 +191,29 @@ export function AdvocateWorkspace({ authUser }: { authUser?: AuthUser }) {
   const [clientConvs, setClientConvs] = useState<ConversationSummary[]>([]);
   const [outgoingCall, setOutgoingCall] = useState<CallSessionDTO | null>(null);
 
-  // Matters state (Bjork Table + CorbelSheet Drawer)
+  // Real Client Matters state (synced from live backend client conversations + real advocate-added matters)
   const [matters, setMatters] = useState<AdvocateMatter[]>(INITIAL_MATTERS);
+
+  useEffect(() => {
+    setMatters((prev) => {
+      const customOnly = prev.filter((m) => !m.id.startsWith('live-conv-'));
+      const liveFromConvs: AdvocateMatter[] = clientConvs.map((c) => ({
+        id: `live-conv-${c.id}`,
+        referenceCode: c.matter.referenceCode,
+        title: c.matter.title,
+        client: c.client?.displayName || 'Client',
+        city: c.advocate.officeCity || 'India',
+        category: c.matter.category || 'General Legal',
+        stage: c.status === 'COMPLETED' || c.status === 'ARCHIVED' ? 'RESOLVED' : 'INTAKE',
+        updatedAt: c.lastMessageAt
+          ? new Date(c.lastMessageAt).toLocaleDateString('en-IN', { day: '2-digit', month: 'short' })
+          : 'Active',
+        docs: [],
+        privateNote: c.lastMessagePreview || 'Active client matter thread.',
+      }));
+      return [...liveFromConvs, ...customOnly];
+    });
+  }, [clientConvs]);
   const [matterFilter, setMatterFilter] = useState<'ALL' | MatterStage>('ALL');
   const [matterSearch, setMatterSearch] = useState('');
   const [selectedMatterId, setSelectedMatterId] = useState<string | null>(null);
@@ -1859,6 +1826,7 @@ export function AdvocateWorkspace({ authUser }: { authUser?: AuthUser }) {
           {view === 'overview' && (
             <AdvocateOverviewAnalytics
               displayName={profileDisplayName}
+              conversations={clientConvs}
               clientConversationsCount={clientConvs.length}
               unreadCount={unreadCount}
               openMattersCount={openMattersCount}

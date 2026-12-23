@@ -1,5 +1,3 @@
-import fs from 'node:fs/promises';
-import path from 'node:path';
 import {
   BadRequestException,
   Body,
@@ -35,8 +33,7 @@ import { AuthModule } from '../auth/auth.module';
 import { clearAuthCookies } from '../common/cookies.util';
 import { verifyPassword } from '../common/crypto.util';
 import { PrismaService } from '../prisma/prisma.module';
-
-const VAULT_ROOT = path.resolve(process.cwd(), '.private_vault');
+import { ObjectStorageService } from '../rag/storage.service';
 
 @Controller('users')
 @UseGuards(JwtCookieAuthGuard)
@@ -44,6 +41,7 @@ export class UsersController {
   constructor(
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
+    private readonly storage: ObjectStorageService,
   ) {}
 
   @Get('me')
@@ -226,15 +224,19 @@ export class UsersController {
       }
     }
 
-    // Purge all private RAG files from disk & database
+    // Purge all private RAG files from private object storage (S3/R2 or local fallback) & database
     const userDocs = await this.prisma.userDocument.findMany({
       where: { ownerUserId: p.userId },
-      select: { id: true, storagePath: true },
+      select: { id: true, storageProvider: true, storageKey: true, storagePath: true },
     });
     for (const d of userDocs) {
-      await fs.unlink(d.storagePath).catch(() => {});
+      await this.storage.deletePrivateObject({
+        storageProvider: d.storageProvider,
+        storageKey: d.storageKey,
+        storagePath: d.storagePath,
+      });
     }
-    await fs.rm(path.join(VAULT_ROOT, p.userId), { recursive: true, force: true }).catch(() => {});
+    await this.storage.removeLocalUserVaultDirectory(p.userId);
 
     const now = new Date();
     const anonEmail = `deleted-${p.userId}@deleted.inquirex.local`;

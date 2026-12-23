@@ -12,6 +12,7 @@ import { CsrfMiddleware, RequestIdMiddleware } from './common/http.filter';
 import { HealthModule } from './health/health.module';
 import { PrismaModule } from './prisma/prisma.module';
 import { RagModule } from './rag/rag.module';
+import { ObjectStorageModule } from './rag/storage.service';
 import { RealtimeModule } from './realtime/realtime.module';
 import { ApiUsageModule } from './telemetry/api-usage.module';
 import { TtsModule } from './tts/tts.module';
@@ -22,6 +23,7 @@ import { UsersModule } from './users/users.module';
     ConfigModule.forRoot({ isGlobal: true }),
     ThrottlerModule.forRoot([{ ttl: 60_000, limit: 120 }]),
     PrismaModule,
+    ObjectStorageModule,
     AuditModule,
     ApiUsageModule,
     AiProvidersModule,

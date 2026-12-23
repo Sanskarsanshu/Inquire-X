@@ -345,7 +345,10 @@ export class AuthController {
     @Req() req: RequestWithMeta,
     @Res() res: Response,
   ) {
-    const webUrl = process.env.WEB_URL || 'http://localhost:3000';
+    const webUrl = (process.env.WEB_URL || 'http://localhost:3000')
+      .split(',')[0]
+      .trim()
+      .replace(/\/+$/, '');
     const stateCookie = req.cookies?.[OAUTH_STATE_COOKIE];
     const originPortal = this.auth.extractOAuthPortalFromState(stateCookie);
     const loginPath = originPortal === 'advocate' ? '/advocate/login' : '/auth/login';

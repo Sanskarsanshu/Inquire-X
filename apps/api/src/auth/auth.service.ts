@@ -346,7 +346,10 @@ export class AuthService {
       },
     });
 
-    const webUrl = process.env.WEB_URL || 'http://localhost:3000';
+    const webUrl = (process.env.WEB_URL || 'http://localhost:3000')
+      .split(',')[0]
+      .trim()
+      .replace(/\/+$/, '');
     const verifyUrl = `${webUrl}/auth/verify-email?token=${rawVerifyToken}`;
     const emailRes = await this.email.sendTransactionalEmail({
       to: email,
@@ -870,7 +873,10 @@ export class AuthService {
       },
     });
 
-    const webUrl = process.env.WEB_URL || 'http://localhost:3000';
+    const webUrl = (process.env.WEB_URL || 'http://localhost:3000')
+      .split(',')[0]
+      .trim()
+      .replace(/\/+$/, '');
     const resetUrl = `${webUrl}/auth/reset-password?token=${rawResetToken}`;
     await this.email.sendTransactionalEmail({
       to: email,
@@ -1033,7 +1039,10 @@ export class AuthService {
       },
     });
 
-    const webUrl = process.env.WEB_URL || 'http://localhost:3000';
+    const webUrl = (process.env.WEB_URL || 'http://localhost:3000')
+      .split(',')[0]
+      .trim()
+      .replace(/\/+$/, '');
     const verifyUrl = `${webUrl}/auth/verify-email?token=${rawVerifyToken}`;
     const emailRes = await this.email.sendTransactionalEmail({
       to: user.email,

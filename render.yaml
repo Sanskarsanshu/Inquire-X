@@ -7,7 +7,7 @@ services:
     runtime: node
     plan: starter
     rootDir: .
-    buildCommand: pnpm install --frozen-lockfile && pnpm --filter @inquire-x/api run prisma:generate && pnpm --filter @inquire-x/api build
+    buildCommand: pnpm install --frozen-lockfile --prod=false && pnpm --filter @inquire-x/api run prisma:generate && pnpm --filter @inquire-x/api build
     preDeployCommand: pnpm --filter @inquire-x/api run db:migrate:deploy
     startCommand: pnpm --filter @inquire-x/api start
     healthCheckPath: /health/ready
@@ -105,6 +105,12 @@ services:
       - key: JWT_AUDIENCE
         value: inquirex-api
       - key: MFA_ENCRYPTION_KEY
+        sync: false
+      - key: GOOGLE_CLIENT_ID
+        sync: false
+      - key: GOOGLE_CLIENT_SECRET
+        sync: false
+      - key: GOOGLE_CALLBACK_URL
         sync: false
       - key: WEB_URL
         sync: false

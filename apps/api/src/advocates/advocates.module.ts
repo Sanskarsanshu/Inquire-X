@@ -1,4 +1,3 @@
-import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import {
@@ -35,6 +34,7 @@ import {
 import { PrismaService } from '../prisma/prisma.module';
 import { AuditService } from '../audit/audit.module';
 import { RealtimeService } from '../realtime/realtime.module';
+import { ObjectStorageService } from '../rag/storage.service';
 import {
   JwtCookieAuthGuard,
   RbacGuard,
@@ -76,8 +76,6 @@ function getClientIp(req: Request): string {
   return req.ip || '127.0.0.1';
 }
 
-const CHAT_ATTACHMENTS_ROOT = path.resolve(process.cwd(), '.chat_attachments');
-const VERIFICATION_DOCS_ROOT = path.resolve(process.cwd(), '.advocate_verification_docs');
 const MAX_CHAT_ATTACHMENT_BYTES = 20 * 1024 * 1024; // 20 MB
 const BLOCKED_EXTENSIONS = new Set([
   '.exe', '.bat', '.cmd', '.sh', '.ps1', '.msi', '.js', '.mjs', '.cjs', '.html', '.htm', '.svg',
@@ -141,6 +139,7 @@ export class AdvocatesService {
     private readonly prisma: PrismaService,
     private readonly audit: AuditService,
     private readonly realtime: RealtimeService,
+    private readonly storage: ObjectStorageService,
   ) {}
 
   private async isFlagEnabled(key: string): Promise<boolean> {
@@ -906,10 +905,13 @@ export class AdvocatesService {
         ? Math.min(3600, Math.max(1, Math.round(parsedDur)))
         : null;
 
-    const convDir = path.join(CHAT_ATTACHMENTS_ROOT, conv.id);
-    await fs.mkdir(convDir, { recursive: true });
-    const storedPath = path.join(convDir, `${crypto.randomUUID()}.bin`);
-    await fs.writeFile(storedPath, file.buffer);
+    const attachmentId = crypto.randomUUID();
+    const stored = await this.storage.putChatAttachment(
+      conv.id,
+      attachmentId,
+      file.buffer,
+      file.mimetype || 'application/octet-stream',
+    );
 
     const isClient = conv.clientUserId === userId;
     const body = (caption ?? '').trim();
@@ -930,7 +932,9 @@ export class AdvocatesService {
           senderUserId: userId,
           senderRole: isClient ? 'USER' : 'ADVOCATE',
           body,
-          attachmentPath: storedPath,
+          attachmentStorageProvider: stored.storageProvider,
+          attachmentStorageKey: stored.storageKey,
+          attachmentPath: stored.storagePath,
           attachmentName: safeName,
           attachmentMime: file.mimetype || 'application/octet-stream',
           attachmentSize: file.size,
@@ -1013,7 +1017,13 @@ export class AdvocatesService {
       });
     }
 
-    const data = await fs.readFile(msg.attachmentPath).catch(() => null);
+    const data = await this.storage
+      .getPrivateObject({
+        storageProvider: msg.attachmentStorageProvider,
+        storageKey: msg.attachmentStorageKey,
+        storagePath: msg.attachmentPath,
+      })
+      .catch(() => null);
     if (!data) {
       throw new NotFoundException({
         code: 'ATTACHMENT_FILE_MISSING',
@@ -1076,10 +1086,25 @@ export class AdvocatesService {
       });
     }
 
+    const attachments = await this.prisma.conversationMessage.findMany({
+      where: { conversationId: conv.id, attachmentPath: { not: null } },
+      select: {
+        attachmentStorageProvider: true,
+        attachmentStorageKey: true,
+        attachmentPath: true,
+      },
+    });
+
     await this.prisma.conversation.delete({ where: { id: conv.id } });
-    await fs
-      .rm(path.join(CHAT_ATTACHMENTS_ROOT, conv.id), { recursive: true, force: true })
-      .catch(() => {});
+    for (const att of attachments) {
+      if (!att.attachmentPath) continue;
+      await this.storage.deletePrivateObject({
+        storageProvider: att.attachmentStorageProvider,
+        storageKey: att.attachmentStorageKey,
+        storagePath: att.attachmentPath,
+      });
+    }
+    await this.storage.removeLocalChatConversationDirectory(conv.id);
 
     await this.audit.record({
       actorUserId: userId,
@@ -1774,10 +1799,13 @@ export class AdvocatesService {
     const docId = crypto.randomUUID();
     const sha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
 
-    const dir = path.join(VERIFICATION_DOCS_ROOT, profile.id);
-    await fs.mkdir(dir, { recursive: true });
-    const storagePath = path.join(dir, `${docId}.${storedExt}`);
-    await fs.writeFile(storagePath, file.buffer);
+    const stored = await this.storage.putAdvocateVerificationDocument(
+      profile.id,
+      docId,
+      storedExt,
+      file.buffer,
+      verifiedMime,
+    );
 
     const latestAppId = profile.verificationApplications[0]?.id ?? null;
 
@@ -1803,7 +1831,9 @@ export class AdvocatesService {
           mimeType: verifiedMime,
           sizeBytes: file.size,
           sha256,
-          storagePath,
+          storageProvider: stored.storageProvider,
+          storageKey: stored.storageKey,
+          storagePath: stored.storagePath,
           version: nextVersion,
           isCurrent: true,
           status: AdvocateDocumentReviewStatus.UPLOADED,
@@ -1870,7 +1900,11 @@ export class AdvocatesService {
     }
 
     await this.prisma.advocateVerificationDocument.delete({ where: { id: doc.id } });
-    await fs.unlink(doc.storagePath).catch(() => {});
+    await this.storage.deletePrivateObject({
+      storageProvider: doc.storageProvider,
+      storageKey: doc.storageKey,
+      storagePath: doc.storagePath,
+    });
 
     await this.audit.record({
       actorUserId: userId,
@@ -1961,7 +1995,11 @@ export class AdvocatesService {
 
     let data: Buffer;
     try {
-      data = await fs.readFile(doc.storagePath);
+      data = await this.storage.getPrivateObject({
+        storageProvider: doc.storageProvider,
+        storageKey: doc.storageKey,
+        storagePath: doc.storagePath,
+      });
     } catch {
       throw new NotFoundException({
         code: 'FILE_MISSING',

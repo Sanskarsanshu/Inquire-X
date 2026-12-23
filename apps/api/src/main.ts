@@ -25,7 +25,12 @@ async function bootstrap() {
     app.set('trust proxy', 1);
   }
 
-  app.use(helmet());
+  app.use(
+    helmet({
+      // Allow cross-origin <img>/<audio>/PDF responses between Vercel frontend and Render API
+      crossOriginResourcePolicy: { policy: 'cross-origin' },
+    }),
+  );
   app.useBodyParser('json', { limit: '2mb' });
   app.useBodyParser('urlencoded', { extended: true, limit: '2mb' });
   app.use(cookieParser());

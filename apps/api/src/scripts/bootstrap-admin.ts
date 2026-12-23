@@ -33,7 +33,7 @@ const DEFAULT_FLAGS = [
   { key: 'CONSULTATION_BOOKING_ENABLED', description: 'Gated pending BCI compliance and Phase 5 scheduling', enabled: false },
   { key: 'ONLINE_PAYMENTS_ENABLED', description: 'Gated pending Razorpay & legal/tax review', enabled: false },
   { key: 'VIDEO_CONSULTATIONS_ENABLED', description: 'Gated pending LiveKit & consultation booking approval', enabled: false },
-  { key: 'DEMO_VERIFICATION_MODE', description: 'Development verification mode clearly labeled DEMO', enabled: true },
+  { key: 'DEMO_VERIFICATION_MODE', description: 'Development verification mode clearly labeled DEMO', enabled: false },
 ] as const;
 
 async function main() {

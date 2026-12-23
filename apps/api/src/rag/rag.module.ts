@@ -2013,7 +2013,6 @@ export class RagController {
   imports: [forwardRef(() => AuthModule)],
   controllers: [RagController, AdminKnowledgeBaseController],
   providers: [
-    ObjectStorageService,
     BgeEmbeddingClientService,
     IngestionQueueService,
     HybridRetrievalService,
@@ -2022,7 +2021,6 @@ export class RagController {
     RagService,
   ],
   exports: [
-    ObjectStorageService,
     BgeEmbeddingClientService,
     IngestionQueueService,
     HybridRetrievalService,

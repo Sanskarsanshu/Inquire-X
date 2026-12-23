@@ -2,7 +2,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs/promises';
 import net from 'node:net';
 import path from 'node:path';
-import { Injectable, Logger, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
+import { Global, Injectable, Logger, Module, OnModuleInit, ServiceUnavailableException } from '@nestjs/common';
 import {
   DeleteObjectCommand,
   GetObjectCommand,
@@ -12,6 +12,8 @@ import {
 
 const LOCAL_KB_ROOT = path.resolve(process.cwd(), '.private_vault', 'knowledge_base');
 const LOCAL_USER_ROOT = path.resolve(process.cwd(), '.private_vault');
+const LOCAL_ADVOCATE_DOCS_ROOT = path.resolve(process.cwd(), '.advocate_verification_docs');
+const LOCAL_CHAT_ATTACHMENTS_ROOT = path.resolve(process.cwd(), '.chat_attachments');
 
 export interface StoredObjectRef {
   storageProvider: 'S3' | 'LOCAL_PRIVATE';
@@ -106,42 +108,57 @@ export class ObjectStorageService implements OnModuleInit {
     return 'LOCAL_PRIVATE';
   }
 
-  async putPrivateObject(
-    documentId: string,
-    versionId: string,
-    buffer: Buffer,
-    contentType: string,
-  ): Promise<StoredObjectRef> {
-    const objectKey = `knowledge-base/${documentId}/${versionId}.bin`;
-
+  private async putScopedObject(params: {
+    objectKey: string;
+    localDir: string;
+    localFileName: string;
+    buffer: Buffer;
+    contentType: string;
+    operationLabel: string;
+  }): Promise<StoredObjectRef> {
     if (this.s3 && this.bucket) {
       await this.s3.send(
         new PutObjectCommand({
           Bucket: this.bucket,
-          Key: objectKey,
-          Body: buffer,
-          ContentType: contentType || 'application/octet-stream',
+          Key: params.objectKey,
+          Body: params.buffer,
+          ContentType: params.contentType || 'application/octet-stream',
           ServerSideEncryption:
             process.env.OBJECT_STORAGE_SSE === 'AES256' ? 'AES256' : undefined,
         }),
       );
       return {
         storageProvider: 'S3',
-        storageKey: objectKey,
-        storagePath: `s3://${this.bucket}/${objectKey}`,
+        storageKey: params.objectKey,
+        storagePath: `s3://${this.bucket}/${params.objectKey}`,
       };
     }
 
-    this.assertDurableStorageAllowed('knowledge base document upload');
-    const dir = path.join(LOCAL_KB_ROOT, documentId);
-    await fs.mkdir(dir, { recursive: true });
-    const fullPath = path.join(dir, `${versionId}.bin`);
-    await fs.writeFile(fullPath, buffer);
+    this.assertDurableStorageAllowed(params.operationLabel);
+    await fs.mkdir(params.localDir, { recursive: true });
+    const fullPath = path.join(params.localDir, params.localFileName);
+    await fs.writeFile(fullPath, params.buffer);
     return {
       storageProvider: 'LOCAL_PRIVATE',
-      storageKey: objectKey,
+      storageKey: params.objectKey,
       storagePath: fullPath,
     };
+  }
+
+  async putPrivateObject(
+    documentId: string,
+    versionId: string,
+    buffer: Buffer,
+    contentType: string,
+  ): Promise<StoredObjectRef> {
+    return this.putScopedObject({
+      objectKey: `knowledge-base/${documentId}/${versionId}.bin`,
+      localDir: path.join(LOCAL_KB_ROOT, documentId),
+      localFileName: `${versionId}.bin`,
+      buffer,
+      contentType,
+      operationLabel: 'knowledge base document upload',
+    });
   }
 
   async putPrivateUserDocument(
@@ -150,36 +167,48 @@ export class ObjectStorageService implements OnModuleInit {
     buffer: Buffer,
     contentType: string,
   ): Promise<StoredObjectRef> {
-    const objectKey = `private-chat/${ownerUserId}/${fileId}.bin`;
+    return this.putScopedObject({
+      objectKey: `private-chat/${ownerUserId}/${fileId}.bin`,
+      localDir: path.join(LOCAL_USER_ROOT, ownerUserId),
+      localFileName: `${fileId}.bin`,
+      buffer,
+      contentType,
+      operationLabel: 'private chat document upload',
+    });
+  }
 
-    if (this.s3 && this.bucket) {
-      await this.s3.send(
-        new PutObjectCommand({
-          Bucket: this.bucket,
-          Key: objectKey,
-          Body: buffer,
-          ContentType: contentType || 'application/octet-stream',
-          ServerSideEncryption:
-            process.env.OBJECT_STORAGE_SSE === 'AES256' ? 'AES256' : undefined,
-        }),
-      );
-      return {
-        storageProvider: 'S3',
-        storageKey: objectKey,
-        storagePath: `s3://${this.bucket}/${objectKey}`,
-      };
-    }
+  async putAdvocateVerificationDocument(
+    advocateProfileId: string,
+    docId: string,
+    ext: string,
+    buffer: Buffer,
+    contentType: string,
+  ): Promise<StoredObjectRef> {
+    const cleanExt = ext.replace(/[^a-z0-9]/gi, '').toLowerCase() || 'bin';
+    return this.putScopedObject({
+      objectKey: `advocate-verification/${advocateProfileId}/${docId}.${cleanExt}`,
+      localDir: path.join(LOCAL_ADVOCATE_DOCS_ROOT, advocateProfileId),
+      localFileName: `${docId}.${cleanExt}`,
+      buffer,
+      contentType,
+      operationLabel: 'advocate verification document upload',
+    });
+  }
 
-    this.assertDurableStorageAllowed('private chat document upload');
-    const userDir = path.join(LOCAL_USER_ROOT, ownerUserId);
-    await fs.mkdir(userDir, { recursive: true });
-    const fullPath = path.join(userDir, `${fileId}.bin`);
-    await fs.writeFile(fullPath, buffer);
-    return {
-      storageProvider: 'LOCAL_PRIVATE',
-      storageKey: objectKey,
-      storagePath: fullPath,
-    };
+  async putChatAttachment(
+    conversationId: string,
+    attachmentId: string,
+    buffer: Buffer,
+    contentType: string,
+  ): Promise<StoredObjectRef> {
+    return this.putScopedObject({
+      objectKey: `chat-attachments/${conversationId}/${attachmentId}.bin`,
+      localDir: path.join(LOCAL_CHAT_ATTACHMENTS_ROOT, conversationId),
+      localFileName: `${attachmentId}.bin`,
+      buffer,
+      contentType,
+      operationLabel: 'client-advocate chat attachment upload',
+    });
   }
 
   async getPrivateObject(ref: {
@@ -187,7 +216,13 @@ export class ObjectStorageService implements OnModuleInit {
     storageKey?: string | null;
     storagePath: string;
   }): Promise<Buffer> {
-    if (ref.storageProvider === 'S3' && this.s3 && this.bucket && ref.storageKey) {
+    if (ref.storageProvider === 'S3') {
+      if (!this.s3 || !this.bucket || !ref.storageKey) {
+        throw new ServiceUnavailableException({
+          code: 'OBJECT_STORAGE_NOT_CONFIGURED',
+          message: 'S3/R2 object storage is not configured to read this private object.',
+        });
+      }
       const res = await this.s3.send(
         new GetObjectCommand({
           Bucket: this.bucket,
@@ -211,15 +246,17 @@ export class ObjectStorageService implements OnModuleInit {
     storageKey?: string | null;
     storagePath: string;
   }): Promise<void> {
-    if (ref.storageProvider === 'S3' && this.s3 && this.bucket && ref.storageKey) {
-      await this.s3
-        .send(
-          new DeleteObjectCommand({
-            Bucket: this.bucket,
-            Key: ref.storageKey,
-          }),
-        )
-        .catch(() => {});
+    if (ref.storageProvider === 'S3') {
+      if (this.s3 && this.bucket && ref.storageKey) {
+        await this.s3
+          .send(
+            new DeleteObjectCommand({
+              Bucket: this.bucket,
+              Key: ref.storageKey,
+            }),
+          )
+          .catch(() => {});
+      }
       return;
     }
     await fs.unlink(ref.storagePath).catch(() => {});
@@ -228,6 +265,21 @@ export class ObjectStorageService implements OnModuleInit {
   async removeLocalDocumentDirectory(documentId: string): Promise<void> {
     await fs
       .rm(path.join(LOCAL_KB_ROOT, documentId), { recursive: true, force: true })
+      .catch(() => {});
+  }
+
+  async removeLocalChatConversationDirectory(conversationId: string): Promise<void> {
+    await fs
+      .rm(path.join(LOCAL_CHAT_ATTACHMENTS_ROOT, conversationId), {
+        recursive: true,
+        force: true,
+      })
+      .catch(() => {});
+  }
+
+  async removeLocalUserVaultDirectory(ownerUserId: string): Promise<void> {
+    await fs
+      .rm(path.join(LOCAL_USER_ROOT, ownerUserId), { recursive: true, force: true })
       .catch(() => {});
   }
 
@@ -319,3 +371,10 @@ export class ObjectStorageService implements OnModuleInit {
     return crypto.createHash('sha256').update(buffer).digest('hex');
   }
 }
+
+@Global()
+@Module({
+  providers: [ObjectStorageService],
+  exports: [ObjectStorageService],
+})
+export class ObjectStorageModule {}

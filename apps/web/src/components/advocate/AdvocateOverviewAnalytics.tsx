@@ -29,11 +29,13 @@ import {
 } from 'lucide-react';
 import { BlockButton } from '@/components/ui/app-dashboard-shell-utils/app-block-kit';
 import { CALM, EXPO, IN_OUT, Segmented } from '@/components/ui/corbel-shell';
+import type { ConversationSummary } from '@/lib/api';
 
 export type PracticeScope = 'all' | 'online' | 'chamber';
 
 export interface AdvocateOverviewAnalyticsProps {
   displayName: string;
+  conversations: ConversationSummary[];
   clientConversationsCount: number;
   unreadCount: number;
   openMattersCount: number;
@@ -47,60 +49,54 @@ export interface AdvocateOverviewAnalyticsProps {
   onToast: (msg: string) => void;
 }
 
-const YEAR = 2026;
-const CUR_MONTH = 9; // Oct
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
-
-const CONSULT_DATA: Record<'online' | 'chamber', Record<'cur' | 'prev', number[]>> = {
-  online: {
-    cur: [14, 18, 22, 19, 25, 31, 28, 26, 33, 36, 39, 44],
-    prev: [10, 12, 16, 15, 19, 23, 21, 19, 24, 26, 29, 34],
-  },
-  chamber: {
-    cur: [9, 10, 12, 13, 14, 17, 16, 15, 18, 19, 21, 24],
-    prev: [8, 9, 11, 10, 12, 14, 14, 13, 15, 16, 18, 20],
-  },
-};
-
-function consultSeries(scope: PracticeScope, year: 'cur' | 'prev'): number[] {
-  if (scope !== 'all') return CONSULT_DATA[scope][year].slice();
-  return CONSULT_DATA.online[year].map((v, i) => v + (CONSULT_DATA.chamber[year][i] ?? 0));
-}
-
-function axisMaxFor(scope: PracticeScope): number {
-  const top = Math.max(...consultSeries(scope, 'cur'), ...consultSeries(scope, 'prev')) * 1.1;
-  const step = [5, 10, 15, 20, 25].find((st) => st * 4 >= top) ?? 20;
-  return step * 4;
-}
-
 const DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
 const DAYPARTS = ['8 AM – 11 AM', '11 AM – 2 PM', '2 PM – 6 PM', '6 PM – 10 PM'];
 const DAYPART_SHORT = ['8–11a', '11–2p', '2–6p', '6–10p'];
-const HEAT_DATA: Record<'online' | 'chamber', number[][]> = {
-  online: [
-    [6, 5, 7, 6, 8, 11, 9],
-    [14, 13, 16, 15, 14, 19, 17],
-    [18, 17, 21, 22, 19, 24, 20],
-    [25, 22, 27, 24, 21, 18, 22],
-  ],
-  chamber: [
-    [4, 5, 6, 5, 6, 8, 2],
-    [9, 10, 11, 12, 10, 14, 3],
-    [11, 9, 12, 13, 12, 15, 2],
-    [5, 4, 6, 5, 7, 6, 1],
-  ],
-};
 
-function heatMatrix(s: PracticeScope): number[][] {
-  if (s !== 'all') return HEAT_DATA[s];
-  return HEAT_DATA.online.map((r, i) => r.map((v, j) => v + (HEAT_DATA.chamber[i]?.[j] ?? 0)));
+function buildMonthlySeries(
+  conversations: ConversationSummary[],
+  targetYear: number,
+  scope: PracticeScope,
+): number[] {
+  const counts = Array.from({ length: 12 }, () => 0);
+  if (scope === 'chamber') return counts; // All platform threads are online unless chamber records exist
+  for (const c of conversations) {
+    const dt = new Date(c.lastMessageAt);
+    if (Number.isNaN(dt.getTime())) continue;
+    if (dt.getFullYear() === targetYear) {
+      counts[dt.getMonth()] += 1;
+    }
+  }
+  return counts;
 }
 
-const EQ_BARS: Record<PracticeScope, number[]> = {
-  all: [0.46, 0.58, 0.52, 0.7, 0.64, 0.78, 0.62, 0.86, 0.75, 0.92],
-  online: [0.42, 0.55, 0.5, 0.68, 0.66, 0.76, 0.64, 0.84, 0.78, 0.94],
-  chamber: [0.52, 0.64, 0.58, 0.72, 0.62, 0.8, 0.68, 0.82, 0.74, 0.88],
-};
+function axisMaxForSeries(cur: number[], prev: number[]): number {
+  const top = Math.max(4, ...cur, ...prev) * 1.2;
+  const step = [1, 2, 5, 10, 15, 20, 25].find((st) => st * 4 >= top) ?? Math.ceil(top / 4);
+  return step * 4;
+}
+
+function buildHeatMatrix(conversations: ConversationSummary[], scope: PracticeScope): number[][] {
+  const grid = Array.from({ length: 4 }, () => Array.from({ length: 7 }, () => 0));
+  if (scope === 'chamber') return grid;
+  for (const c of conversations) {
+    const dt = new Date(c.lastMessageAt);
+    if (Number.isNaN(dt.getTime())) continue;
+    const dayIdx = (dt.getDay() + 6) % 7; // Mon=0 .. Sun=6
+    const hr = dt.getHours();
+    const row = hr < 11 ? 0 : hr < 14 ? 1 : hr < 18 ? 2 : 3;
+    grid[row][dayIdx] += 1;
+  }
+  return grid;
+}
+
+function buildEqBars(profileScore: number): number[] {
+  const ratio = Math.max(0.08, Math.min(1, profileScore / 100));
+  return Array.from({ length: 10 }, (_, i) =>
+    Number(Math.min(1, Math.max(0.1, ratio * (0.65 + (i / 10) * 0.4))).toFixed(2)),
+  );
+}
 
 const fillY = (v: number, max: number) => (1 - Math.min(1, v / Math.max(1, max))) * 100;
 const num = (n: number) => Math.round(n).toLocaleString('en-US');
@@ -280,17 +276,16 @@ function MiniBars({ values, delay }: { values: number[]; delay: number }) {
   );
 }
 
-function MiniSpark({ scope, delay }: { scope: PracticeScope; delay: number }) {
+function MiniSpark({ series, curMonth, delay }: { series: number[]; curMonth: number; delay: number }) {
   const id = useId().replace(/:/g, '');
-  const r = consultSeries(scope, 'cur');
-  const pts = Array.from({ length: 8 }, (_, i) => r[(CUR_MONTH - 7 + i + 12) % 12] ?? 0);
+  const pts = Array.from({ length: 8 }, (_, i) => series[(curMonth - 7 + i + 12) % 12] ?? 0);
   const lo = Math.min(...pts) * 0.85;
   const hi = Math.max(...pts, lo + 1);
   const xy = pts.map((v, i) => [4 + i * (74 / 7), 34 - ((v - lo) / (hi - lo)) * 26] as const);
   const line = xy.map(([x, y], i) => `${i ? 'L' : 'M'}${x.toFixed(1)} ${y.toFixed(1)}`).join(' ');
   const end = xy[xy.length - 1] ?? [78, 20];
   return (
-    <svg viewBox="0 0 82 40" className="h-10 w-[82px] overflow-visible" key={scope}>
+    <svg viewBox="0 0 82 40" className="h-10 w-[82px] overflow-visible">
       <defs>
         <linearGradient id={`${id}g`} x1="0" x2="0" y1="0" y2="1">
           <stop offset="0" style={{ stopColor: 'var(--bjork-accent)', stopOpacity: 0.25 }} />
@@ -503,10 +498,20 @@ function PracticeGauge({ score, delta }: { score: number; delta: number }) {
 }
 
 /* ── Monthly Consultations Travelling-Lens Bar Chart ──────────────────── */
-function ConsultationsBarChart({ scope }: { scope: PracticeScope }) {
+function ConsultationsBarChart({
+  scope,
+  conversations,
+  currentYear,
+  currentMonth,
+}: {
+  scope: PracticeScope;
+  conversations: ConversationSummary[];
+  currentYear: number;
+  currentMonth: number;
+}) {
   const [year, setYear] = useState<'cur' | 'prev'>('cur');
-  const [pinned, setPinned] = useState(CUR_MONTH);
-  const [shown, setShown] = useState(CUR_MONTH);
+  const [pinned, setPinned] = useState(currentMonth);
+  const [shown, setShown] = useState(currentMonth);
   const [entered, setEntered] = useState(false);
   const [plotRef, plot] = useSize<HTMLDivElement>();
   const colsRef = useRef<HTMLDivElement>(null);
@@ -518,20 +523,18 @@ function ConsultationsBarChart({ scope }: { scope: PracticeScope }) {
     return () => window.clearTimeout(t);
   }, [reduce]);
 
-  const data = consultSeries(scope, year);
-  const prev = consultSeries(scope, 'prev');
-  const cur = consultSeries(scope, 'cur');
-  const max = axisMaxFor(scope);
-  const isFc = (i: number) => year === 'cur' && i > CUR_MONTH;
+  const cur = useMemo(() => buildMonthlySeries(conversations, currentYear, scope), [conversations, currentYear, scope]);
+  const prev = useMemo(() => buildMonthlySeries(conversations, currentYear - 1, scope), [conversations, currentYear, scope]);
+  const data = year === 'cur' ? cur : prev;
+  const max = axisMaxForSeries(cur, prev);
+  const isFc = (i: number) => year === 'cur' && i > currentMonth;
   const done = data.filter((_, i) => !isFc(i));
   const avg = done.reduce((a, b) => a + b, 0) / Math.max(1, done.length);
   const total = done.reduce((a, b) => a + b, 0);
-  const yr = year === 'cur' ? YEAR : YEAR - 1;
+  const yr = year === 'cur' ? currentYear : currentYear - 1;
   const v = data[shown] ?? 0;
-  const yoy =
-    year === 'cur'
-      ? ((cur[shown] ?? 0) - (prev[shown] ?? 1)) / Math.max(1, prev[shown] ?? 1)
-      : null;
+  const prevVal = prev[shown] ?? 0;
+  const yoy = year === 'cur' && prevVal > 0 ? ((cur[shown] ?? 0) - prevVal) / prevVal : null;
 
   const H = plot.h || 226;
   const barTop = (H * fillY(v, max)) / 100;
@@ -569,19 +572,19 @@ function ConsultationsBarChart({ scope }: { scope: PracticeScope }) {
         <h2 className="flex items-center gap-1.5 text-[14px] font-semibold text-[color:var(--bjork-text)]">
           Monthly Consultations
           <InfoHint
-            text={`Completed consultations & matter intakes by month (${YEAR} Nov–Dec projected).`}
+            text={`Real client consultation threads by month in ${yr}.`}
           />
         </h2>
         <span className="font-mono text-[12px] text-[color:var(--bjork-text-soft)]">
-          {num(total)} {year === 'cur' ? 'YTD' : `in ${YEAR - 1}`}
+          {num(total)} {year === 'cur' ? 'YTD' : `in ${currentYear - 1}`}
         </span>
         <div className="ml-auto">
           <Segmented<'prev' | 'cur'>
             compact
             label="Year"
             items={[
-              { id: 'prev', label: String(YEAR - 1) },
-              { id: 'cur', label: String(YEAR) },
+              { id: 'prev', label: String(currentYear - 1) },
+              { id: 'cur', label: String(currentYear) },
             ]}
             value={year}
             onChange={setYear}
@@ -761,8 +764,14 @@ function ConsultationsBarChart({ scope }: { scope: PracticeScope }) {
 }
 
 /* ── Client Inquiry Heatmap (Adapts to all 5 Bjork Palettes!) ─────────── */
-function InquiryHeatmap({ scope }: { scope: PracticeScope }) {
-  const h = heatMatrix(scope);
+function InquiryHeatmap({
+  scope,
+  conversations,
+}: {
+  scope: PracticeScope;
+  conversations: ConversationSummary[];
+}) {
+  const h = useMemo(() => buildHeatMatrix(conversations, scope), [conversations, scope]);
   const max = Math.max(1, ...h.flat());
   const level = (v: number) => (v <= 0 ? 0 : Math.max(1, Math.ceil((v / max) * 4)));
   const [hot, setHot] = useState<{ r: number; c: number; x: number; y: number } | null>(null);
@@ -870,40 +879,60 @@ function InquiryHeatmap({ scope }: { scope: PracticeScope }) {
 const DONUT_GAP = 1.6;
 const DONUT_COLORS = ['var(--blk-accent-fill)', 'var(--bjork-accent)', 'var(--bjork-border-strong)'];
 
-function PracticeDonut({ scope, areas }: { scope: PracticeScope; areas: string[] }) {
+function PracticeDonut({
+  scope,
+  areas,
+  conversations,
+}: {
+  scope: PracticeScope;
+  areas: string[];
+  conversations: ConversationSummary[];
+}) {
   const [focus, setFocus] = useState(-1);
-  const parts = useMemo(() => {
-    const top3 = [
-      areas[0] || 'Property / Tenancy',
-      areas[1] || 'Civil / Contract',
-      areas[2] || 'Consumer & Family',
-    ];
-    return scope === 'online'
-      ? [
-          { label: top3[0], value: 52 },
-          { label: top3[1], value: 31 },
-          { label: top3[2], value: 17 },
-        ]
-      : scope === 'chamber'
-        ? [
-            { label: top3[0], value: 44 },
-            { label: top3[1], value: 36 },
-            { label: top3[2], value: 20 },
-          ]
-        : [
-            { label: top3[0], value: 48 },
-            { label: top3[1], value: 33 },
-            { label: top3[2], value: 19 },
-          ];
-  }, [scope, areas]);
-
-  const total = parts.reduce((s, p) => s + p.value, 0);
+  const { parts, total } = useMemo(() => {
+    const filtered = scope === 'chamber' ? [] : conversations;
+    const counts = new Map<string, number>();
+    for (const c of filtered) {
+      const cat = c.matter.category || areas[0] || 'General Legal';
+      counts.set(cat, (counts.get(cat) ?? 0) + 1);
+    }
+    const sorted = Array.from(counts.entries()).sort((a, b) => b[1] - a[1]);
+    const totalCount = filtered.length;
+    if (totalCount === 0) {
+      return {
+        total: 0,
+        parts: [
+          { label: areas[0] || 'Property / Tenancy', count: 0, value: 0 },
+          { label: areas[1] || 'Civil / Contract', count: 0, value: 0 },
+          { label: areas[2] || 'Consumer & Family', count: 0, value: 0 },
+        ],
+      };
+    }
+    const top2 = sorted.slice(0, 2);
+    const restCount = sorted.slice(2).reduce((s, [, n]) => s + n, 0);
+    const items = top2.map(([label, count]) => ({
+      label,
+      count,
+      value: Math.round((count / totalCount) * 100),
+    }));
+    if (restCount > 0) {
+      items.push({
+        label: sorted.length === 3 ? sorted[2][0] : 'Other Practice Areas',
+        count: restCount,
+        value: Math.max(0, 100 - items.reduce((s, x) => s + x.value, 0)),
+      });
+    }
+    return { total: totalCount, parts: items };
+  }, [scope, areas, conversations]);
   let acc = 0;
-  const segs = parts.map((p) => {
-    const s = { start: acc, len: (p.value / total) * 100 };
-    acc += s.len;
-    return s;
-  });
+  const segs =
+    total > 0
+      ? parts.map((p) => {
+          const s = { start: acc, len: p.value };
+          acc += s.len;
+          return s;
+        })
+      : [];
   const k = focus < 0 ? 0 : focus;
   const activePart = parts[k];
 
@@ -912,7 +941,7 @@ function PracticeDonut({ scope, areas }: { scope: PracticeScope; areas: string[]
       <header className="mb-3.5 flex min-h-8 items-center">
         <h2 className="flex items-center gap-1.5 text-[14px] font-semibold text-[color:var(--bjork-text)]">
           Practice Mix
-          <InfoHint text="Share of client inquiries across your primary areas of practice." />
+          <InfoHint text="Share of live client inquiries across your practice areas." />
         </h2>
       </header>
 
@@ -922,7 +951,7 @@ function PracticeDonut({ scope, areas }: { scope: PracticeScope; areas: string[]
             <Count value={total} duration={0.95} />
           </p>
           <p className="mt-1.5 flex items-center gap-1.5 text-[11.5px] text-[color:var(--bjork-text-soft)]">
-            inquiries this quarter <DeltaPill v={0.114} />
+            {total === 1 ? 'live client inquiry' : 'live client inquiries'}
           </p>
 
           <ul className="m-0 mt-3.5 grid list-none gap-0.5 p-0">
@@ -1013,6 +1042,7 @@ function PracticeDonut({ scope, areas }: { scope: PracticeScope; areas: string[]
 /* ── Main Exported Overview View ──────────────────────────────────────── */
 export function AdvocateOverviewAnalytics({
   displayName,
+  conversations,
   clientConversationsCount,
   unreadCount,
   openMattersCount,
@@ -1028,10 +1058,22 @@ export function AdvocateOverviewAnalytics({
   const [scope, setScope] = useState<PracticeScope>('all');
   const [exported, setExported] = useState(false);
 
-  const series = consultSeries(scope, 'cur');
-  const curMonth = series[CUR_MONTH] ?? 0;
-  const prevMonth = series[CUR_MONTH - 1] ?? 1;
-  const last3 = [series[CUR_MONTH - 2] ?? 0, prevMonth, curMonth];
+  const now = new Date();
+  const currentYear = now.getFullYear();
+  const currentMonth = now.getMonth();
+  const series = useMemo(
+    () => buildMonthlySeries(conversations, currentYear, scope),
+    [conversations, currentYear, scope],
+  );
+  const curMonth = series[currentMonth] ?? 0;
+  const prevMonth = currentMonth > 0 ? (series[currentMonth - 1] ?? 0) : 0;
+  const last3 = [
+    series[(currentMonth - 2 + 12) % 12] ?? 0,
+    prevMonth,
+    curMonth,
+  ];
+  const monthDelta = prevMonth > 0 ? (curMonth - prevMonth) / prevMonth : 0;
+  const eqBars = useMemo(() => buildEqBars(profileScore), [profileScore]);
 
   const handleExportCsv = () => {
     const rows: (string | number)[][] = [
@@ -1044,15 +1086,15 @@ export function AdvocateOverviewAnalytics({
       ['Profile Readiness', `${profileScore}%`],
       ['Verification Status', verificationStatus],
       [],
-      ['Month', `Consultations ${YEAR}`],
-      ...MONTHS.map((m, i) => [m + (i > CUR_MONTH ? ' (projected)' : ''), series[i] ?? 0]),
+      ['Month', `Consultations ${currentYear}`],
+      ...MONTHS.map((m, i) => [m, series[i] ?? 0]),
     ];
     const csv = rows.map((row) => row.join(',')).join('\n');
     try {
       const url = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
       const a = document.createElement('a');
       a.href = url;
-      a.download = `inquirex-practice-${scope}-${YEAR}.csv`;
+      a.download = `inquirex-practice-${scope}-${currentYear}.csv`;
       a.click();
       window.setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch {
@@ -1060,7 +1102,7 @@ export function AdvocateOverviewAnalytics({
     }
     setExported(true);
     window.setTimeout(() => setExported(false), 1600);
-    onToast(`Exported inquirex-practice-${scope}-${YEAR}.csv`);
+    onToast(`Exported inquirex-practice-${scope}-${currentYear}.csv`);
   };
 
   return (
@@ -1090,7 +1132,9 @@ export function AdvocateOverviewAnalytics({
           />
           <p className="hidden items-center gap-1.5 px-1 text-[12px] text-[color:var(--bjork-text-soft)] xl:flex">
             <Clock size={13.5} aria-hidden="true" />
-            <span>Oct {YEAR}</span>
+            <span>
+              {MONTHS[currentMonth]} {currentYear}
+            </span>
           </p>
           <BlockButton variant="secondary" size="sm" onClick={() => onNavigate('messages')}>
             <MessageSquare size={13.5} />
@@ -1118,7 +1162,7 @@ export function AdvocateOverviewAnalytics({
             label="Client Threads"
             tip="Active real-time client conversations in your inbox."
             value={clientConversationsCount}
-            delta={0.142}
+            delta={monthDelta}
             actionLabel="Open messages & calls"
             onAction={() => onNavigate('messages')}
           >
@@ -1128,13 +1172,13 @@ export function AdvocateOverviewAnalytics({
           <KpiCard
             i={1}
             label="Consultations (MTD)"
-            tip="Completed online and chamber consultations this month."
+            tip="Live client consultations active this month."
             value={curMonth}
-            delta={(curMonth - prevMonth) / Math.max(1, prevMonth)}
+            delta={monthDelta}
             actionLabel="Open client matters"
             onAction={() => onNavigate('matters')}
           >
-            <MiniSpark scope={scope} delay={0.2} />
+            <MiniSpark series={series} curMonth={currentMonth} delay={0.2} />
           </KpiCard>
 
           <KpiCard
@@ -1142,7 +1186,7 @@ export function AdvocateOverviewAnalytics({
             label="Open Matters"
             tip="Active legal matters progressing through intake, drafting, or filing."
             value={openMattersCount}
-            delta={0.084}
+            delta={0}
             actionLabel="Manage matter queue"
             onAction={() => onNavigate('matters')}
           >
@@ -1155,12 +1199,12 @@ export function AdvocateOverviewAnalytics({
             tip="Completeness of your Advocate profile and Bar Council verification."
             value={profileScore}
             format={(n) => `${Math.round(n)}%`}
-            delta={isVerified ? 0.12 : 0.04}
+            delta={0}
             points
             actionLabel={isVerified ? 'Verified profile' : 'Complete verification'}
             onAction={() => onNavigate('verification')}
           >
-            <MiniEqualiser values={EQ_BARS[scope]} delay={0.2} />
+            <MiniEqualiser values={eqBars} delay={0.2} />
           </KpiCard>
         </section>
 
@@ -1179,7 +1223,7 @@ export function AdvocateOverviewAnalytics({
             </span>
           </header>
 
-          <PracticeGauge score={profileScore} delta={isVerified ? 12 : 4} />
+          <PracticeGauge score={profileScore} delta={0} />
 
           <div className="mt-4 space-y-1">
             <h3 className="text-[13.5px] font-semibold text-[color:var(--bjork-text)]">
@@ -1206,7 +1250,12 @@ export function AdvocateOverviewAnalytics({
           aria-label="Monthly consultations"
           className="col-span-12 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-surface)] p-5 shadow-[var(--bjork-shadow-surface)] lg:col-span-8"
         >
-          <ConsultationsBarChart scope={scope} />
+          <ConsultationsBarChart
+            scope={scope}
+            conversations={conversations}
+            currentYear={currentYear}
+            currentMonth={currentMonth}
+          />
         </section>
 
         {/* Row 3: Inquiry Heatmap (7 cols) + Practice Mix Donut (5 cols) */}
@@ -1214,14 +1263,14 @@ export function AdvocateOverviewAnalytics({
           aria-label="Client inquiries by time"
           className="col-span-12 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-surface)] p-5 shadow-[var(--bjork-shadow-surface)] lg:col-span-7"
         >
-          <InquiryHeatmap scope={scope} />
+          <InquiryHeatmap scope={scope} conversations={conversations} />
         </section>
 
         <section
           aria-label="Practice mix"
           className="col-span-12 rounded-[16px] border border-[color:var(--bjork-border)] bg-[var(--bjork-surface)] p-5 shadow-[var(--bjork-shadow-surface)] lg:col-span-5"
         >
-          <PracticeDonut scope={scope} areas={practiceAreas} />
+          <PracticeDonut scope={scope} areas={practiceAreas} conversations={conversations} />
         </section>
       </div>
     </div>

@@ -385,6 +385,8 @@ model AdvocateVerificationDocument {
   mimeType          String                       @map("mime_type") @db.VarChar(120)
   sizeBytes         Int                          @map("size_bytes")
   sha256            String                       @db.VarChar(64)
+  storageProvider   String                       @default("LOCAL_PRIVATE") @map("storage_provider") @db.VarChar(30)
+  storageKey        String?                      @map("storage_key") @db.VarChar(500)
   storagePath       String                       @map("storage_path") @db.VarChar(500)
   version           Int                          @default(1)
   isCurrent         Boolean                      @default(true) @map("is_current")
@@ -470,8 +472,10 @@ model ConversationMessage {
   conversationId     String    @map("conversation_id") @db.Uuid
   senderUserId       String    @map("sender_user_id") @db.Uuid
   senderRole         String    @map("sender_role") @db.VarChar(20)
-  body               String
-  attachmentPath     String?   @map("attachment_path") @db.VarChar(500)
+  body                      String
+  attachmentStorageProvider String?   @map("attachment_storage_provider") @db.VarChar(30)
+  attachmentStorageKey      String?   @map("attachment_storage_key") @db.VarChar(500)
+  attachmentPath            String?   @map("attachment_path") @db.VarChar(500)
   attachmentName     String?   @map("attachment_name") @db.VarChar(255)
   attachmentMime     String?   @map("attachment_mime") @db.VarChar(120)
   attachmentSize     Int?      @map("attachment_size")
