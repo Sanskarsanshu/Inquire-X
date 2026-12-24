@@ -801,33 +801,33 @@ export class RagService {
       }
     }
 
-    const created = await this.prisma.$transaction(async (tx) => {
-      const doc = await tx.userDocument.create({
-        data: {
-          id: fileId,
-          ownerUserId,
-          fileName: safeName,
-          mimeType: file.mimetype || 'application/octet-stream',
-          sizeBytes: file.size,
-          sha256,
-          storageProvider: stored.storageProvider,
-          storageKey: stored.storageKey,
-          storagePath: stored.storagePath,
-          extractionMethod: method,
-          extractedCharCount,
-          pageCount: Math.max(1, pages.length),
-          chunkCount: legalChunks.length,
-          status,
-        },
-      });
+    const created = await this.prisma.$transaction(
+      async (tx) => {
+        const doc = await tx.userDocument.create({
+          data: {
+            id: fileId,
+            ownerUserId,
+            fileName: safeName,
+            mimeType: file.mimetype || 'application/octet-stream',
+            sizeBytes: file.size,
+            sha256,
+            storageProvider: stored.storageProvider,
+            storageKey: stored.storageKey,
+            storagePath: stored.storagePath,
+            extractionMethod: method,
+            extractedCharCount,
+            pageCount: Math.max(1, pages.length),
+            chunkCount: legalChunks.length,
+            status,
+          },
+        });
 
-      if (legalChunks.length > 0) {
-        const insertedIds: { id: string; idx: number }[] = [];
-        for (let idx = 0; idx < legalChunks.length; idx++) {
-          const c = legalChunks[idx];
-          const cid = crypto.randomUUID();
-          await tx.userDocumentChunk.create({
-            data: {
+        if (legalChunks.length > 0) {
+          const insertedIds: { id: string; idx: number }[] = [];
+          const chunkRows = legalChunks.map((c, idx) => {
+            const cid = crypto.randomUUID();
+            insertedIds.push({ id: cid, idx });
+            return {
               id: cid,
               documentId: doc.id,
               ownerUserId,
@@ -837,33 +837,41 @@ export class RagService {
               content: c.content,
               tokenCount: c.tokenCount,
               embeddingModel: privEmbedModel,
-            },
+            };
           });
-          insertedIds.push({ id: cid, idx });
-        }
 
-        for (const item of insertedIds) {
-          if (privVectors && privVectors[item.idx]) {
-            const vecLit = this.bgeClient.toPgVectorLiteral(privVectors[item.idx]);
-            await tx.$executeRaw(Prisma.sql`
-              UPDATE inquire_x.user_document_chunks
-              SET
-                embedding_1024 = ${vecLit}::public.vector,
-                search_tsv = to_tsvector('simple', coalesce(section_heading, '') || ' ' || content)
-              WHERE id = ${item.id}::uuid
-            `);
+          await tx.userDocumentChunk.createMany({ data: chunkRows });
+
+          if (privVectors) {
+            const VECTOR_UPDATE_BATCH = 25;
+            for (let start = 0; start < insertedIds.length; start += VECTOR_UPDATE_BATCH) {
+              const slice = insertedIds.slice(start, start + VECTOR_UPDATE_BATCH);
+              const valueTuples = slice.map((item) => {
+                const vecLit = this.bgeClient.toPgVectorLiteral(privVectors![item.idx]);
+                return Prisma.sql`(${item.id}::uuid, ${vecLit}::public.vector)`;
+              });
+              await tx.$executeRaw(Prisma.sql`
+                UPDATE inquire_x.user_document_chunks AS c
+                SET
+                  embedding_1024 = v.vec,
+                  search_tsv = to_tsvector('simple', coalesce(c.section_heading, '') || ' ' || c.content)
+                FROM (VALUES ${Prisma.join(valueTuples)}) AS v(id, vec)
+                WHERE c.id = v.id
+              `);
+            }
           } else {
             await tx.$executeRaw(Prisma.sql`
               UPDATE inquire_x.user_document_chunks
               SET search_tsv = to_tsvector('simple', coalesce(section_heading, '') || ' ' || content)
-              WHERE id = ${item.id}::uuid
+              WHERE document_id = ${doc.id}::uuid
             `);
           }
         }
-      }
 
-      return doc;
-    });
+        return doc;
+      },
+      { maxWait: 15_000, timeout: 60_000 },
+    );
 
     await this.audit.record({
       actorUserId: ownerUserId,

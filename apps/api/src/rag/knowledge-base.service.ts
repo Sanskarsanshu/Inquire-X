@@ -639,15 +639,15 @@ export class KnowledgeBaseService implements OnModuleInit {
       await updateProgress(92, 'INDEXING_PGVECTOR_AND_FTS');
       const now = new Date();
 
-      await this.prisma.$transaction(async (tx) => {
-        await tx.knowledgeBaseChunk.deleteMany({ where: { versionId } });
+      await this.prisma.$transaction(
+        async (tx) => {
+          await tx.knowledgeBaseChunk.deleteMany({ where: { versionId } });
 
-        const insertedIds: { id: string; idx: number }[] = [];
-        for (let idx = 0; idx < chunks.length; idx++) {
-          const c = chunks[idx];
-          const chunkId = crypto.randomUUID();
-          await tx.knowledgeBaseChunk.create({
-            data: {
+          const insertedIds: { id: string; idx: number }[] = [];
+          const chunkRows = chunks.map((c, idx) => {
+            const chunkId = crypto.randomUUID();
+            insertedIds.push({ id: chunkId, idx });
+            return {
               id: chunkId,
               documentId: doc.id,
               versionId: version.id,
@@ -677,66 +677,77 @@ export class KnowledgeBaseService implements OnModuleInit {
               embeddingModel: embedRes.model,
               embeddingRevision: embedRes.revision,
               embeddedAt: now,
+            };
+          });
+
+          // Bulk-insert relational chunks in 1 round trip instead of N sequential creates
+          if (chunkRows.length > 0) {
+            await tx.knowledgeBaseChunk.createMany({ data: chunkRows });
+          }
+
+          // Batched parameterized pgvector(1024) + FTS tsvector updates (25 chunks per query)
+          const VECTOR_UPDATE_BATCH = 25;
+          for (let start = 0; start < insertedIds.length; start += VECTOR_UPDATE_BATCH) {
+            const slice = insertedIds.slice(start, start + VECTOR_UPDATE_BATCH);
+            const valueTuples = slice.map((item) => {
+              const vecLit = this.bgeClient.toPgVectorLiteral(embedRes.vectors[item.idx]);
+              return Prisma.sql`(${item.id}::uuid, ${vecLit}::public.vector)`;
+            });
+            await tx.$executeRaw(Prisma.sql`
+              UPDATE inquire_x.knowledge_base_chunks AS c
+              SET
+                embedding_1024 = v.vec,
+                search_tsv = to_tsvector(
+                  'simple',
+                  coalesce(c.parent_heading, '') || ' ' ||
+                  coalesce(c.chapter, '') || ' ' ||
+                  coalesce(c.section, '') || ' ' ||
+                  coalesce(c.subsection, '') || ' ' ||
+                  coalesce(c.clause, '') || ' ' ||
+                  coalesce(c.section_heading, '') || ' ' ||
+                  coalesce(c.content, '')
+                )
+              FROM (VALUES ${Prisma.join(valueTuples)}) AS v(id, vec)
+              WHERE c.id = v.id
+            `);
+          }
+
+          await tx.knowledgeBaseDocumentVersion.update({
+            where: { id: version.id },
+            data: {
+              extractionMethod: method,
+              extractedCharCount,
+              pageCount: Math.max(1, pages.length),
+              chunkCount: chunks.length,
+              embeddingProvider: embedRes.provider,
+              embeddingModel: embedRes.model,
+              embeddingModelRevision: embedRes.revision,
+              embeddingDimensions: embedRes.dimension,
+              chunkingVersion: LEGAL_CHUNKING_VERSION,
+              normalizationVersion: NORMALIZATION_VERSION,
+              ocrStatus,
+              ocrConfidence,
+              lowQualityPages,
+              extractedStructureJson: structureJson,
+              promptInjectionCount,
+              status: KnowledgeBaseVersionStatus.INDEXED,
+              progressPct: 100,
+              processingStage: 'READY_FOR_REVIEW',
+              errorMessage: null,
+              indexedAt: now,
             },
           });
-          insertedIds.push({ id: chunkId, idx });
-        }
 
-        // Write real pgvector(1024) + PostgreSQL Full-Text Search tsvector via parameterized SQL
-        for (const item of insertedIds) {
-          const vecLit = this.bgeClient.toPgVectorLiteral(embedRes.vectors[item.idx]);
-          await tx.$executeRaw(Prisma.sql`
-            UPDATE inquire_x.knowledge_base_chunks
-            SET
-              embedding_1024 = ${vecLit}::public.vector,
-              search_tsv = to_tsvector(
-                'simple',
-                coalesce(parent_heading, '') || ' ' ||
-                coalesce(chapter, '') || ' ' ||
-                coalesce(section, '') || ' ' ||
-                coalesce(subsection, '') || ' ' ||
-                coalesce(clause, '') || ' ' ||
-                coalesce(section_heading, '') || ' ' ||
-                coalesce(content, '')
-              )
-            WHERE id = ${item.id}::uuid
-          `);
-        }
-
-        await tx.knowledgeBaseDocumentVersion.update({
-          where: { id: version.id },
-          data: {
-            extractionMethod: method,
-            extractedCharCount,
-            pageCount: Math.max(1, pages.length),
-            chunkCount: chunks.length,
-            embeddingProvider: embedRes.provider,
-            embeddingModel: embedRes.model,
-            embeddingModelRevision: embedRes.revision,
-            embeddingDimensions: embedRes.dimension,
-            chunkingVersion: LEGAL_CHUNKING_VERSION,
-            normalizationVersion: NORMALIZATION_VERSION,
-            ocrStatus,
-            ocrConfidence,
-            lowQualityPages,
-            extractedStructureJson: structureJson,
-            promptInjectionCount,
-            status: KnowledgeBaseVersionStatus.INDEXED,
-            progressPct: 100,
-            processingStage: 'READY_FOR_REVIEW',
-            errorMessage: null,
-            indexedAt: now,
-          },
-        });
-
-        // Never auto-publish; never disrupt an already-published version during replacement
-        if (!isReplacementWhilePublished && doc.status !== KnowledgeBaseDocumentStatus.PUBLISHED) {
-          await tx.knowledgeBaseDocument.update({
-            where: { id: doc.id },
-            data: { status: KnowledgeBaseDocumentStatus.INDEXED },
-          });
-        }
-      });
+          // Never auto-publish; never disrupt an already-published version during replacement
+          if (!isReplacementWhilePublished && doc.status !== KnowledgeBaseDocumentStatus.PUBLISHED) {
+            await tx.knowledgeBaseDocument.update({
+              where: { id: doc.id },
+              data: { status: KnowledgeBaseDocumentStatus.INDEXED },
+            });
+          }
+        },
+        { maxWait: 15_000, timeout: 60_000 },
+      );
 
       this.logger.log(
         `KB indexed doc=${doc.id} v${version.versionNumber}: ${chunks.length} legal chunks (${embedRes.model} ${embedRes.dimension}d, ${embedRes.latencyMs}ms)`,
