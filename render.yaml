@@ -32,8 +32,15 @@ services:
       # Cap V8 heap to keep Node.js safely below Render Free's 512 MB cgroup limit
       - key: NODE_OPTIONS
         value: "--max-old-space-size=384"
+      # Verified 2-hop proxy chain in zero-cost cloud mode: Cloudflare Worker -> Render LB -> NestJS.
+      # Worker strips client-supplied X-Forwarded-For and sets authoritative CF-Connecting-IP;
+      # set matching INTERNAL_PROXY_SECRET on both Render and Cloudflare Worker to block direct Render bypasses.
       - key: TRUST_PROXY
         value: "1"
+      - key: TRUST_PROXY_HOPS
+        value: "2"
+      - key: INTERNAL_PROXY_SECRET
+        sync: false
       - key: API_PORT
         value: "4000"
       # Same-origin Cloudflare Worker proxy mode (/api/* + /socket.io/* -> Render) uses SameSite=Lax; Secure.

@@ -7,6 +7,11 @@ interface Env {
    * so browsers receive first-party `SameSite=Lax; Secure; HttpOnly` cookies.
    */
   API_ORIGIN?: string;
+  /**
+   * Optional shared secret (set via `wrangler secret put INTERNAL_PROXY_SECRET`) sent to Render
+   * so the backend can reject direct requests that bypass the Cloudflare Worker proxy.
+   */
+  INTERNAL_PROXY_SECRET?: string;
 }
 
 const ADVOCATE_DETAIL_RE = /^\/user\/advocates\/[^/]+\/?$/;
@@ -21,6 +26,37 @@ const HOP_BY_HOP_HEADERS = new Set([
   'transfer-encoding',
   'host',
 ]);
+
+// Client-controlled forwarding headers that MUST be stripped before proxying to prevent IP spoofing
+const STRIPPED_FORWARDING_HEADERS = new Set([
+  'x-forwarded-for',
+  'x-real-ip',
+  'true-client-ip',
+  'forwarded',
+  'x-forwarded-host',
+  'x-forwarded-proto',
+  'x-inquirex-proxy-secret',
+]);
+
+function applySecurityHeaders(headers: Headers, isHttps: boolean): void {
+  if (isHttps) {
+    headers.set('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
+  headers.set('X-Frame-Options', 'DENY');
+  headers.set('X-Content-Type-Options', 'nosniff');
+  headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+  headers.set('Permissions-Policy', 'microphone=(self), camera=(self), geolocation=()');
+}
+
+function withSecurityHeaders(resp: Response, isHttps: boolean, statusOverride?: number): Response {
+  const headers = new Headers(resp.headers);
+  applySecurityHeaders(headers, isHttps);
+  return new Response(resp.body, {
+    status: statusOverride ?? resp.status,
+    statusText: resp.statusText,
+    headers,
+  });
+}
 
 function isProxyPath(pathname: string): boolean {
   // Reject protocol-relative paths (`//...`) or backslash tricks before matching
@@ -49,22 +85,39 @@ function normalizeOrigin(raw: string | undefined): string | null {
   }
 }
 
-async function proxyToBackend(request: Request, url: URL, apiOrigin: string): Promise<Response> {
+async function proxyToBackend(
+  request: Request,
+  url: URL,
+  apiOrigin: string,
+  internalProxySecret: string | undefined,
+): Promise<Response> {
+  const isHttps = url.protocol === 'https:';
+
   let upstreamUrl: URL;
   try {
     upstreamUrl = new URL(url.pathname + url.search, apiOrigin);
   } catch {
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    applySecurityHeaders(headers, isHttps);
     return new Response(
-      JSON.stringify({ success: false, error: { code: 'INVALID_REQUEST_PATH', message: 'Invalid request path.' } }),
-      { status: 400, headers: { 'Content-Type': 'application/json' } },
+      JSON.stringify({
+        success: false,
+        error: { code: 'INVALID_REQUEST_PATH', message: 'Invalid request path.' },
+      }),
+      { status: 400, headers },
     );
   }
 
   // Strict SSRF defense-in-depth: upstream origin must ALWAYS exactly match configured API_ORIGIN
   if (upstreamUrl.origin !== apiOrigin) {
+    const headers = new Headers({ 'Content-Type': 'application/json' });
+    applySecurityHeaders(headers, isHttps);
     return new Response(
-      JSON.stringify({ success: false, error: { code: 'FORBIDDEN_PROXY_TARGET', message: 'Invalid proxy destination.' } }),
-      { status: 400, headers: { 'Content-Type': 'application/json' } },
+      JSON.stringify({
+        success: false,
+        error: { code: 'FORBIDDEN_PROXY_TARGET', message: 'Invalid proxy destination.' },
+      }),
+      { status: 400, headers },
     );
   }
 
@@ -73,6 +126,7 @@ async function proxyToBackend(request: Request, url: URL, apiOrigin: string): Pr
   const headers = new Headers();
   request.headers.forEach((value, key) => {
     const lower = key.toLowerCase();
+    if (STRIPPED_FORWARDING_HEADERS.has(lower)) return;
     if (HOP_BY_HOP_HEADERS.has(lower)) {
       // Preserve Connection/Upgrade headers specifically for WebSocket handshakes
       if (!(isWebSocket && lower === 'connection')) return;
@@ -80,8 +134,18 @@ async function proxyToBackend(request: Request, url: URL, apiOrigin: string): Pr
     headers.set(key, value);
   });
 
+  // Forward ONLY Cloudflare edge-authenticated client IP (cannot be spoofed by end users)
+  const cfClientIp = (request.headers.get('cf-connecting-ip') || '').trim();
+  if (cfClientIp) {
+    headers.set('x-forwarded-for', cfClientIp);
+  }
   headers.set('x-forwarded-host', url.host);
   headers.set('x-forwarded-proto', url.protocol.replace(':', ''));
+
+  const proxySecret = (internalProxySecret || '').trim();
+  if (proxySecret) {
+    headers.set('x-inquirex-proxy-secret', proxySecret);
+  }
 
   const init: RequestInit = {
     method: request.method,
@@ -97,21 +161,21 @@ async function proxyToBackend(request: Request, url: URL, apiOrigin: string): Pr
   try {
     upstreamResp = await fetch(new Request(upstreamUrl.toString(), init));
   } catch {
+    const errHeaders = new Headers({
+      'Content-Type': 'application/json',
+      'Retry-After': '5',
+    });
+    applySecurityHeaders(errHeaders, isHttps);
     return new Response(
       JSON.stringify({
         success: false,
         error: {
           code: 'UPSTREAM_UNAVAILABLE',
-          message: 'Backend service is starting up or temporarily unreachable. Please retry in a few seconds.',
+          message:
+            'Backend service is starting up or temporarily unreachable. Please retry in a few seconds.',
         },
       }),
-      {
-        status: 502,
-        headers: {
-          'Content-Type': 'application/json',
-          'Retry-After': '5',
-        },
-      },
+      { status: 502, headers: errHeaders },
     );
   }
 
@@ -146,6 +210,8 @@ async function proxyToBackend(request: Request, url: URL, apiOrigin: string): Pr
     outHeaders.append('Set-Cookie', cleaned);
   }
 
+  applySecurityHeaders(outHeaders, isHttps);
+
   return new Response(upstreamResp.body, {
     status: upstreamResp.status,
     statusText: upstreamResp.statusText,
@@ -156,19 +222,20 @@ async function proxyToBackend(request: Request, url: URL, apiOrigin: string): Pr
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    const isHttps = url.protocol === 'https:';
 
     // 1. Same-origin API & Socket.IO proxy to Render backend when API_ORIGIN is configured
     if (isProxyPath(url.pathname)) {
       const apiOrigin = normalizeOrigin(env.API_ORIGIN);
       if (apiOrigin) {
-        return proxyToBackend(request, url, apiOrigin);
+        return proxyToBackend(request, url, apiOrigin, env.INTERNAL_PROXY_SECRET);
       }
     }
 
     // 2. Direct static asset match (all 23 prerendered routes + JS/CSS/media)
     const assetResponse = await env.ASSETS.fetch(request);
     if (assetResponse.status !== 404) {
-      return assetResponse;
+      return withSecurityHeaders(assetResponse, isHttps);
     }
 
     // 3. Rewrite dynamic client-side advocate profile route `/user/advocates/:id`
@@ -180,10 +247,7 @@ export default {
       const shellUrl = new URL('/user/advocates/_', url.origin);
       const shellResp = await env.ASSETS.fetch(new Request(shellUrl.toString(), request));
       if (shellResp.ok) {
-        return new Response(shellResp.body, {
-          status: 200,
-          headers: shellResp.headers,
-        });
+        return withSecurityHeaders(shellResp, isHttps, 200);
       }
     }
 
@@ -191,12 +255,9 @@ export default {
     const notFoundUrl = new URL('/404.html', url.origin);
     const notFoundResp = await env.ASSETS.fetch(new Request(notFoundUrl.toString(), request));
     if (notFoundResp.ok) {
-      return new Response(notFoundResp.body, {
-        status: 404,
-        headers: notFoundResp.headers,
-      });
+      return withSecurityHeaders(notFoundResp, isHttps, 404);
     }
 
-    return assetResponse;
+    return withSecurityHeaders(assetResponse, isHttps);
   },
 };

@@ -186,24 +186,44 @@ export function detectImageExtensionFromMagic(buf: Buffer): 'png' | 'jpg' | 'web
   return null;
 }
 
+let ephemeralDevSigningSecret: string | null = null;
+
 function getSigningSecret(): string {
-  return (
+  const configured = (
+    process.env.DOCUMENT_SIGNING_SECRET ||
     process.env.MFA_ENCRYPTION_KEY ||
     process.env.JWT_ACCESS_SECRET ||
-    'inquirex-dev-doc-signing-fallback'
-  );
+    ''
+  ).trim();
+
+  if (configured.length >= 32) {
+    return configured;
+  }
+
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error(
+      'DOCUMENT_SIGNING_SECRET (or MFA_ENCRYPTION_KEY / JWT_ACCESS_SECRET) must be configured (>= 32 chars) in production.',
+    );
+  }
+
+  // Non-production dev fallback: ephemeral per-process secret (never a hardcoded static string)
+  if (!ephemeralDevSigningSecret) {
+    ephemeralDevSigningSecret = crypto.randomBytes(32).toString('hex');
+  }
+  return ephemeralDevSigningSecret;
 }
 
 export interface SignedDocumentTokenPayload {
   docId: string;
   userId: string;
   role: 'ADVOCATE' | 'ADMIN';
+  sid: string;
   exp: number;
 }
 
 /**
- * Mints a short-lived HMAC-SHA256 signed token (default 180 seconds) for authorized
- * private verification document preview or download.
+ * Mints a short-lived HMAC-SHA256 signed token (default 180 seconds) bound to a specific
+ * authenticated user and active session for confidential verification document access.
  */
 export function signDocumentAccessToken(
   payload: Omit<SignedDocumentTokenPayload, 'exp'>,
@@ -227,8 +247,14 @@ export function verifyDocumentAccessToken(token: string): SignedDocumentTokenPay
   const parts = token.split('.');
   if (parts.length !== 2) return null;
   const [encoded, providedSig] = parts;
+  let secret: string;
+  try {
+    secret = getSigningSecret();
+  } catch {
+    return null;
+  }
   const expectedSig = crypto
-    .createHmac('sha256', getSigningSecret())
+    .createHmac('sha256', secret)
     .update(encoded)
     .digest('base64url');
 
@@ -240,7 +266,7 @@ export function verifyDocumentAccessToken(token: string): SignedDocumentTokenPay
     const parsed = JSON.parse(
       Buffer.from(encoded, 'base64url').toString('utf8'),
     ) as SignedDocumentTokenPayload;
-    if (!parsed.docId || !parsed.userId || !parsed.exp) return null;
+    if (!parsed.docId || !parsed.userId || !parsed.sid || !parsed.exp) return null;
     if (parsed.exp < Math.floor(Date.now() / 1000)) return null;
     return parsed;
   } catch {

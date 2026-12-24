@@ -289,9 +289,9 @@ function evaluateEvidenceAbstention(params: {
 }
 
 function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) return fwd.split(',')[0].trim();
-  return req.ip || '127.0.0.1';
+  // Rely strictly on Express hop-validated req.ip (configured via TRUST_PROXY_HOPS),
+  // never raw client-spoofable x-forwarded-for headers.
+  return req.ip || req.socket?.remoteAddress || '127.0.0.1';
 }
 
 function sanitizeFileName(raw: string): string {

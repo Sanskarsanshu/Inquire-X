@@ -4,10 +4,26 @@ import { Logger, RequestMethod, ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
 import type { NestExpressApplication } from '@nestjs/platform-express';
 import cookieParser from 'cookie-parser';
+import type { NextFunction, Request, Response } from 'express';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
+import { timingSafeEqualStr } from './common/crypto.util';
 import { ApiExceptionFilter } from './common/http.filter';
 import { RealtimeService } from './realtime/realtime.module';
+
+function resolveTrustProxyHops(): number {
+  const rawHops = (process.env.TRUST_PROXY_HOPS || '').trim();
+  if (rawHops !== '') {
+    const parsed = Number(rawHops);
+    if (Number.isInteger(parsed) && parsed >= 0 && parsed <= 5) {
+      return parsed;
+    }
+  }
+  if (process.env.NODE_ENV === 'production' || process.env.TRUST_PROXY === '1') {
+    return 1;
+  }
+  return 0;
+}
 
 async function bootstrap() {
   const logger = new Logger('Bootstrap');
@@ -21,8 +37,34 @@ async function bootstrap() {
 
   const app = await NestFactory.create<NestExpressApplication>(AppModule, { bodyParser: false });
 
-  if (process.env.NODE_ENV === 'production' || process.env.TRUST_PROXY === '1') {
-    app.set('trust proxy', 1);
+  const trustProxyHops = resolveTrustProxyHops();
+  if (trustProxyHops > 0) {
+    app.set('trust proxy', trustProxyHops);
+  }
+
+  // Optional proxy-origin lock: when INTERNAL_PROXY_SECRET is set, reject direct origin bypasses
+  // on /api/* and /socket.io/* while keeping Render's /health/* probes accessible.
+  const internalProxySecret = (process.env.INTERNAL_PROXY_SECRET || '').trim();
+  if (internalProxySecret) {
+    app.use((req: Request, res: Response, next: NextFunction) => {
+      const p = req.path || '';
+      if (p === '/health/live' || p === '/health/ready') {
+        next();
+        return;
+      }
+      const provided = req.header('x-inquirex-proxy-secret') || '';
+      if (!provided || !timingSafeEqualStr(provided, internalProxySecret)) {
+        res.status(403).json({
+          success: false,
+          error: {
+            code: 'FORBIDDEN_DIRECT_ORIGIN',
+            message: 'Direct access to backend origin is not permitted.',
+          },
+        });
+        return;
+      }
+      next();
+    });
   }
 
   app.use(

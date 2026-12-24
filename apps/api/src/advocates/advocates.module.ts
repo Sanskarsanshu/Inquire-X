@@ -17,6 +17,7 @@ import {
   Query,
   Req,
   Res,
+  ServiceUnavailableException,
   UploadedFile,
   UseGuards,
   UseInterceptors,
@@ -70,11 +71,9 @@ function maskEnrollment(raw: string): string {
 }
 
 function getClientIp(req: Request): string {
-  const fwd = req.headers['x-forwarded-for'];
-  if (typeof fwd === 'string' && fwd.length > 0) {
-    return fwd.split(',')[0].trim();
-  }
-  return req.ip || '127.0.0.1';
+  // Rely strictly on Express hop-validated req.ip (configured via TRUST_PROXY_HOPS),
+  // never raw client-spoofable x-forwarded-for headers.
+  return req.ip || req.socket?.remoteAddress || '127.0.0.1';
 }
 
 const MAX_CHAT_ATTACHMENT_BYTES = Math.max(
@@ -82,30 +81,254 @@ const MAX_CHAT_ATTACHMENT_BYTES = Math.max(
   Number(process.env.CHAT_ATTACHMENT_MAX_BYTES || 20 * 1024 * 1024),
 ); // Default 20 MB (10 MB on Render Free)
 const BLOCKED_EXTENSIONS = new Set([
-  '.exe', '.bat', '.cmd', '.sh', '.ps1', '.msi', '.js', '.mjs', '.cjs', '.html', '.htm', '.svg',
+  '.exe', '.bat', '.cmd', '.sh', '.ps1', '.msi', '.dll', '.com', '.scr', '.vbs',
+  '.js', '.mjs', '.cjs', '.ts', '.jsx', '.tsx', '.html', '.htm', '.xhtml', '.shtml',
+  '.svg', '.svgz', '.xml', '.xsl', '.xslt', '.php', '.py', '.rb', '.jar', '.hta',
 ]);
 
+const SAFE_INLINE_IMAGE_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/webp',
+  'image/gif',
+]);
+
+const SAFE_INLINE_AUDIO_MIMES = new Set([
+  'audio/webm',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mpeg',
+  'audio/mp4',
+]);
+
+const HTML_OR_SVG_SIGNATURE_RE =
+  /(?:<!doctype\s+html|<html[\s>]|<head[\s>]|<body[\s>]|<script[\s>]|<iframe[\s>]|<object[\s>]|<embed[\s>]|<svg[\s>]|<foreignobject[\s>]|http:\/\/www\.w3\.org\/2000\/svg|javascript:\s*\w|on(?:load|error|click|mouseover)\s*=)/i;
+
 function sanitizeAttachmentName(raw: string): string {
-  const base = path.basename(raw || 'attachment').replace(/[^\w.\-\s()]/g, '_').trim();
-  return (base || 'attachment').slice(0, 180);
+  const withoutControls = String(raw || 'attachment')
+    .replace(/[\x00-\x1F\x7F\r\n]/g, '')
+    .replace(/[\\/";]/g, '_');
+  const base = path
+    .basename(withoutControls)
+    .replace(/[^\w.\-\s()]/g, '_')
+    .replace(/\s+/g, ' ')
+    .trim();
+  const safe = base.replace(/^\.+/, '') || 'attachment';
+  return safe.slice(0, 180);
 }
 
-function resolveAttachmentKind(
-  mimeType: string,
+function buildSafeContentDisposition(disposition: 'inline' | 'attachment', fileName: string): string {
+  const safeName = sanitizeAttachmentName(fileName);
+  const asciiFallback = safeName.replace(/[^\x20-\x7E]/g, '_').replace(/["\\;\r\n]/g, '_');
+  const encoded = encodeURIComponent(safeName);
+  return `${disposition}; filename="${asciiFallback}"; filename*=UTF-8''${encoded}`;
+}
+
+function isExecutableBinaryBuffer(buf: Buffer): boolean {
+  if (buf.length < 2) return false;
+  // Windows PE / MZ executable
+  if (buf[0] === 0x4d && buf[1] === 0x5a) return true;
+  // ELF executable
+  if (buf.length >= 4 && buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) {
+    return true;
+  }
+  // Mach-O / Java class / Fat binary
+  if (
+    buf.length >= 4 &&
+    ((buf[0] === 0xcf && buf[1] === 0xfa && buf[2] === 0xed && buf[3] === 0xfe) ||
+      (buf[0] === 0xfe && buf[1] === 0xed && buf[2] === 0xfa && buf[3] === 0xcf) ||
+      (buf[0] === 0xce && buf[1] === 0xfa && buf[2] === 0xed && buf[3] === 0xfe) ||
+      (buf[0] === 0xfe && buf[1] === 0xed && buf[2] === 0xfa && buf[3] === 0xce) ||
+      (buf[0] === 0xca && buf[1] === 0xfe && buf[2] === 0xba && buf[3] === 0xbe))
+  ) {
+    return true;
+  }
+  // Shebang script (#!)
+  if (buf[0] === 0x23 && buf[1] === 0x21) return true;
+  return false;
+}
+
+/**
+ * Validates chat attachment contents strictly from magic bytes (never trusting client MIME).
+ * Rejects executables, disguised HTML/SVG/active scripts, macro-enabled Office files, and unknown binaries.
+ */
+function inspectAndClassifyChatAttachment(
+  buf: Buffer,
   fileName: string,
-  hint?: string,
-): 'IMAGE' | 'VOICE' | 'FILE' {
-  const mime = (mimeType || '').toLowerCase();
-  const ext = path.extname(fileName).toLowerCase();
-  if (hint === 'VOICE' || mime.startsWith('audio/') || ['.webm', '.ogg', '.m4a', '.mp3', '.wav', '.opus'].includes(ext)) {
-    if (hint === 'VOICE' || mime.startsWith('audio/') || ['.ogg', '.m4a', '.mp3', '.wav', '.opus'].includes(ext)) {
-      return 'VOICE';
+  kindHint?: string,
+): { kind: 'IMAGE' | 'VOICE' | 'FILE'; verifiedMime: string } {
+  if (!buf || buf.length === 0) {
+    throw new BadRequestException({
+      code: 'EMPTY_ATTACHMENT',
+      message: 'Please attach a non-empty file, image, or voice recording.',
+    });
+  }
+
+  if (isExecutableBinaryBuffer(buf)) {
+    throw new BadRequestException({
+      code: 'UNSAFE_ATTACHMENT_CONTENT',
+      message: 'Executable or binary script payloads are not allowed.',
+    });
+  }
+
+  // 1. Raster Images (PNG, JPEG, WEBP, GIF — explicitly NO SVG)
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return { kind: 'IMAGE', verifiedMime: 'image/png' };
+  }
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { kind: 'IMAGE', verifiedMime: 'image/jpeg' };
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { kind: 'IMAGE', verifiedMime: 'image/webp' };
+  }
+  if (
+    buf.length >= 6 &&
+    (buf.subarray(0, 6).toString('ascii') === 'GIF87a' ||
+      buf.subarray(0, 6).toString('ascii') === 'GIF89a')
+  ) {
+    return { kind: 'IMAGE', verifiedMime: 'image/gif' };
+  }
+
+  // 2. Audio / Voice Recordings (WebM, Ogg, WAV, MP3, MP4/M4A)
+  if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return { kind: 'VOICE', verifiedMime: 'audio/webm' };
+  }
+  if (buf.length >= 4 && buf.subarray(0, 4).toString('ascii') === 'OggS') {
+    return { kind: 'VOICE', verifiedMime: 'audio/ogg' };
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buf.subarray(8, 12).toString('ascii') === 'WAVE'
+  ) {
+    return { kind: 'VOICE', verifiedMime: 'audio/wav' };
+  }
+  if (
+    buf.length >= 3 &&
+    (buf.subarray(0, 3).toString('ascii') === 'ID3' ||
+      (buf[0] === 0xff && (buf[1] === 0xfb || buf[1] === 0xf3 || buf[1] === 0xf2)))
+  ) {
+    return { kind: 'VOICE', verifiedMime: 'audio/mpeg' };
+  }
+  if (buf.length >= 8 && buf.subarray(4, 8).toString('ascii') === 'ftyp') {
+    return { kind: 'VOICE', verifiedMime: 'audio/mp4' };
+  }
+
+  // 3. PDF Documents (%PDF-)
+  if (buf.length >= 5 && buf.subarray(0, 5).toString('ascii') === '%PDF-') {
+    const latin1 = buf.toString('latin1');
+    if (/\/(?:JavaScript|JS|Launch|RichMedia|XFA)\b/i.test(latin1)) {
+      throw new BadRequestException({
+        code: 'UNSAFE_ATTACHMENT_CONTENT',
+        message: 'PDF contains unsafe active scripts or launch actions and cannot be uploaded.',
+      });
     }
+    return { kind: 'FILE', verifiedMime: 'application/pdf' };
   }
-  if (hint === 'IMAGE' || mime.startsWith('image/') || ['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext)) {
-    return 'IMAGE';
+
+  // 4. OpenXML Office Documents (DOCX / XLSX / PPTX via ZIP signature)
+  if (buf.length >= 4 && buf[0] === 0x50 && buf[1] === 0x4b && buf[2] === 0x03 && buf[3] === 0x04) {
+    const latin1 = buf.toString('latin1');
+    if (/vbaProject\.bin|activeX\/|<!ENTITY\s+/i.test(latin1)) {
+      throw new BadRequestException({
+        code: 'UNSAFE_ATTACHMENT_CONTENT',
+        message: 'Office archive contains macros, ActiveX controls, or unsafe XML entities.',
+      });
+    }
+    if (latin1.includes('[Content_Types].xml')) {
+      if (latin1.includes('word/document.xml')) {
+        return {
+          kind: 'FILE',
+          verifiedMime:
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        };
+      }
+      if (latin1.includes('xl/workbook.xml')) {
+        return {
+          kind: 'FILE',
+          verifiedMime: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        };
+      }
+      if (latin1.includes('ppt/presentation.xml')) {
+        return {
+          kind: 'FILE',
+          verifiedMime:
+            'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        };
+      }
+    }
+    throw new BadRequestException({
+      code: 'UNSUPPORTED_FILE_TYPE',
+      message: 'Only valid DOCX, XLSX, or PPTX Office archives are supported.',
+    });
   }
-  return 'FILE';
+
+  // 5. Reject disguised HTML, SVG, XML, or script content before plain-text fallback
+  const headText = buf.subarray(0, Math.min(buf.length, 8192)).toString('utf8');
+  if (HTML_OR_SVG_SIGNATURE_RE.test(headText) || /^\s*<\?xml\b/i.test(headText)) {
+    throw new BadRequestException({
+      code: 'UNSAFE_ATTACHMENT_CONTENT',
+      message: 'HTML, SVG, XML, and script payloads are not allowed as attachments.',
+    });
+  }
+
+  // 6. Plain text files (.txt, .csv, .md) — strictly printable text with zero NUL bytes
+  const ext = path.extname(fileName).toLowerCase();
+  const isTextExt = ext === '.txt' || ext === '.csv' || ext === '.md';
+  if (isTextExt && kindHint !== 'IMAGE' && kindHint !== 'VOICE') {
+    const sample = buf.subarray(0, Math.min(buf.length, 8192));
+    for (let i = 0; i < sample.length; i++) {
+      if (sample[i] === 0) {
+        throw new BadRequestException({
+          code: 'INVALID_ATTACHMENT_CONTENT',
+          message: 'Binary file cannot be uploaded with a plain-text extension.',
+        });
+      }
+    }
+    const fullText = buf.toString('utf8');
+    if (HTML_OR_SVG_SIGNATURE_RE.test(fullText)) {
+      throw new BadRequestException({
+        code: 'UNSAFE_ATTACHMENT_CONTENT',
+        message: 'Text file contains disallowed HTML, SVG, or script markup.',
+      });
+    }
+    return { kind: 'FILE', verifiedMime: 'text/plain; charset=utf-8' };
+  }
+
+  throw new BadRequestException({
+    code: 'INVALID_ATTACHMENT_CONTENT',
+    message:
+      'Unsupported or invalid file content. Allowed attachments: PNG, JPEG, WEBP, GIF, WebM/OGG/WAV/MP3/M4A audio, PDF, DOCX/XLSX/PPTX, and plain TXT/CSV.',
+  });
+}
+
+function detectSafeInlineMimeFromBytes(buf: Buffer): string | null {
+  try {
+    const inspected = inspectAndClassifyChatAttachment(buf, 'file.bin');
+    if (
+      (inspected.kind === 'IMAGE' && SAFE_INLINE_IMAGE_MIMES.has(inspected.verifiedMime)) ||
+      (inspected.kind === 'VOICE' && SAFE_INLINE_AUDIO_MIMES.has(inspected.verifiedMime))
+    ) {
+      return inspected.verifiedMime;
+    }
+    return null;
+  } catch {
+    return null;
+  }
 }
 
 function serializeMessageAttachment(
@@ -881,7 +1104,7 @@ export class AdvocatesService {
     if (file.size > MAX_CHAT_ATTACHMENT_BYTES) {
       throw new BadRequestException({
         code: 'ATTACHMENT_TOO_LARGE',
-        message: 'Attachment exceeds the 20 MB limit.',
+        message: `Attachment exceeds the ${Math.round(MAX_CHAT_ATTACHMENT_BYTES / (1024 * 1024))} MB limit.`,
       });
     }
 
@@ -893,6 +1116,13 @@ export class AdvocatesService {
         message: 'Executable or script files are not allowed in chat.',
       });
     }
+
+    // Validate actual binary magic bytes & derive MIME strictly from content (never trusting client mimetype)
+    const { kind, verifiedMime } = inspectAndClassifyChatAttachment(
+      file.buffer,
+      safeName,
+      kindHint,
+    );
 
     const conv = await this.prisma.conversation.findUnique({ where: { id: conversationId } });
     if (!conv) {
@@ -908,7 +1138,6 @@ export class AdvocatesService {
       });
     }
 
-    const kind = resolveAttachmentKind(file.mimetype, safeName, kindHint);
     const parsedDur = Number(durationSecondsRaw);
     const durationSeconds =
       kind === 'VOICE' && Number.isFinite(parsedDur) && parsedDur >= 0
@@ -920,7 +1149,7 @@ export class AdvocatesService {
       conv.id,
       attachmentId,
       file.buffer,
-      file.mimetype || 'application/octet-stream',
+      verifiedMime,
     );
 
     const isClient = conv.clientUserId === userId;
@@ -946,7 +1175,7 @@ export class AdvocatesService {
           attachmentStorageKey: stored.storageKey,
           attachmentPath: stored.storagePath,
           attachmentName: safeName,
-          attachmentMime: file.mimetype || 'application/octet-stream',
+          attachmentMime: verifiedMime,
           attachmentSize: file.size,
           attachmentKind: kind,
           attachmentDuration: durationSeconds,
@@ -1935,6 +2164,7 @@ export class AdvocatesService {
     docId: string,
     actorUserId: string,
     actorRole: 'ADVOCATE' | 'ADMIN',
+    sessionId: string,
   ) {
     const doc = await this.prisma.advocateVerificationDocument.findUnique({
       where: { id: docId },
@@ -1953,7 +2183,20 @@ export class AdvocatesService {
       });
     }
 
-    const signed = signDocumentAccessToken({ docId: doc.id, userId: actorUserId, role: actorRole });
+    let signed: { token: string; expiresAt: string };
+    try {
+      signed = signDocumentAccessToken({
+        docId: doc.id,
+        userId: actorUserId,
+        role: actorRole,
+        sid: sessionId,
+      });
+    } catch {
+      throw new ServiceUnavailableException({
+        code: 'DOCUMENT_SIGNING_NOT_CONFIGURED',
+        message: 'Document access signing is not configured on this server.',
+      });
+    }
     return {
       documentId: doc.id,
       fileName: doc.fileName,
@@ -1964,7 +2207,19 @@ export class AdvocatesService {
     };
   }
 
-  async streamSignedVerificationDocument(docId: string, token: string, req: Request) {
+  async streamSignedVerificationDocument(
+    docId: string,
+    token: string,
+    req: AuthenticatedRequest,
+  ) {
+    const principal = req.principal;
+    if (!principal) {
+      throw new ForbiddenException({
+        code: 'AUTHENTICATION_REQUIRED',
+        message: 'Active authenticated session required to access confidential documents.',
+      });
+    }
+
     const payload = verifyDocumentAccessToken(token);
     if (!payload || payload.docId !== docId) {
       throw new ForbiddenException({
@@ -1973,29 +2228,28 @@ export class AdvocatesService {
       });
     }
 
-    const [doc, actor] = await Promise.all([
-      this.prisma.advocateVerificationDocument.findUnique({
-        where: { id: docId },
-        include: { advocateProfile: { select: { userId: true } } },
-      }),
-      this.prisma.user.findUnique({
-        where: { id: payload.userId },
-        include: {
-          roleAssignments: { where: { revokedAt: null }, include: { role: true } },
-        },
-      }),
-    ]);
+    // Strictly bind signed token to the authenticated user AND the active session that minted it
+    if (payload.userId !== principal.userId || payload.sid !== principal.sessionId) {
+      throw new ForbiddenException({
+        code: 'DOCUMENT_TOKEN_SESSION_MISMATCH',
+        message: 'Document access link does not belong to your active session.',
+      });
+    }
 
-    if (!doc || !actor || actor.accountStatus !== AccountStatus.ACTIVE) {
+    const doc = await this.prisma.advocateVerificationDocument.findUnique({
+      where: { id: docId },
+      include: { advocateProfile: { select: { userId: true } } },
+    });
+
+    if (!doc) {
       throw new ForbiddenException({
         code: 'ACCESS_DENIED',
         message: 'Unauthorized document access.',
       });
     }
 
-    const roles = actor.roleAssignments.map((r) => r.role.code);
-    const isAdmin = payload.role === 'ADMIN' && roles.includes('ADMIN');
-    const isOwner = payload.role === 'ADVOCATE' && doc.advocateProfile.userId === actor.id;
+    const isAdmin = payload.role === 'ADMIN' && principal.roles.includes('ADMIN');
+    const isOwner = payload.role === 'ADVOCATE' && doc.advocateProfile.userId === principal.userId;
     if (!isAdmin && !isOwner) {
       throw new ForbiddenException({
         code: 'ACCESS_DENIED',
@@ -2017,24 +2271,62 @@ export class AdvocatesService {
       });
     }
 
+    // Verify SHA-256 cryptographic integrity before streaming confidential document bytes
+    if (doc.sha256) {
+      const actualSha256 = this.storage.sha256(data);
+      const expectedBuf = Buffer.from(doc.sha256.toLowerCase(), 'utf8');
+      const actualBuf = Buffer.from(actualSha256.toLowerCase(), 'utf8');
+      if (
+        expectedBuf.length !== actualBuf.length ||
+        !crypto.timingSafeEqual(expectedBuf, actualBuf)
+      ) {
+        await this.audit.record({
+          actorUserId: principal.userId,
+          actorRoleSnapshot: isAdmin ? 'ADMIN' : 'ADVOCATE',
+          action: 'DOCUMENT_INTEGRITY_MISMATCH',
+          resourceType: 'advocate_verification_document',
+          resourceId: doc.id,
+          outcome: 'FAILURE',
+          reasonCode: 'SHA256_MISMATCH',
+          requestId: req.requestId,
+          ip: getClientIp(req),
+        });
+        throw new ServiceUnavailableException({
+          code: 'DOCUMENT_INTEGRITY_FAILED',
+          message: 'Stored document failed SHA-256 integrity verification and cannot be served.',
+        });
+      }
+    }
+
     if (isAdmin) {
       await this.audit.record({
-        actorUserId: actor.id,
+        actorUserId: principal.userId,
         actorRoleSnapshot: 'ADMIN',
         action: 'ADMIN_VIEWED_VERIFICATION_DOCUMENT',
         resourceType: 'advocate_verification_document',
         resourceId: doc.id,
         outcome: 'SUCCESS',
-        requestId: (req as AuthenticatedRequest).requestId,
+        requestId: req.requestId,
         ip: getClientIp(req),
         metadata: { documentType: doc.documentType },
       });
     }
 
+    // Derive safe MIME from actual bytes rather than trusting raw DB/client MIME
+    const verifiedMime = isValidPdfBuffer(data)
+      ? 'application/pdf'
+      : (() => {
+          const imgExt = detectImageExtensionFromMagic(data);
+          if (imgExt === 'png') return 'image/png';
+          if (imgExt === 'jpg') return 'image/jpeg';
+          if (imgExt === 'webp') return 'image/webp';
+          return 'application/octet-stream';
+        })();
+
     return {
       data,
-      fileName: doc.fileName,
-      mimeType: doc.mimeType,
+      fileName: sanitizeAttachmentName(doc.fileName),
+      mimeType: verifiedMime,
     };
   }
 
@@ -2916,13 +3208,22 @@ export class ConversationsController {
     @Query('download') download?: string,
   ) {
     const file = await this.advocates.getMessageAttachment(id, messageId, req.principal!.userId);
-    const forceDownload = download === '1' || file.kind === 'FILE';
-    const disposition = forceDownload ? 'attachment' : 'inline';
-    res.setHeader('Content-Type', file.mimeType);
+    // Re-verify magic bytes before ever allowing inline rendering (prevents same-origin XSS)
+    const validatedInlineMime =
+      download !== '1' && file.kind !== 'FILE'
+        ? detectSafeInlineMimeFromBytes(file.data)
+        : null;
+    const disposition: 'inline' | 'attachment' = validatedInlineMime ? 'inline' : 'attachment';
+    const responseMime =
+      validatedInlineMime ??
+      (isValidPdfBuffer(file.data) ? 'application/pdf' : 'application/octet-stream');
+
+    res.setHeader('Content-Type', responseMime);
     res.setHeader('Content-Length', String(file.data.length));
-    res.setHeader('Content-Disposition', `${disposition}; filename="${file.fileName.replace(/"/g, '')}"`);
+    res.setHeader('Content-Disposition', buildSafeContentDisposition(disposition, file.fileName));
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Cache-Control', 'private, max-age=3600');
+    res.setHeader('Content-Security-Policy', "default-src 'none'; sandbox");
+    res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.send(file.data);
   }
 
@@ -3001,6 +3302,7 @@ export class AdvocateSelfController {
       docId,
       req.principal!.userId,
       'ADVOCATE',
+      req.principal!.sessionId,
     );
     return { success: true, data };
   }
@@ -3022,26 +3324,33 @@ export class AdvocateSelfController {
 }
 
 @Controller('advocate-documents')
+@UseGuards(JwtCookieAuthGuard)
 export class AdvocateDocumentsAccessController {
   constructor(private readonly advocates: AdvocatesService) {}
 
   @Get(':docId/file')
   async serveSignedFile(
-    @Req() req: Request,
+    @Req() req: AuthenticatedRequest,
     @Res() res: Response,
     @Param('docId') docId: string,
     @Query('token') token?: string,
     @Query('download') download?: string,
   ) {
     const file = await this.advocates.streamSignedVerificationDocument(docId, token || '', req);
-    const disposition = download === '1' ? 'attachment' : 'inline';
+    const canInline =
+      download !== '1' &&
+      (file.mimeType === 'application/pdf' || SAFE_INLINE_IMAGE_MIMES.has(file.mimeType));
+    const disposition: 'inline' | 'attachment' = canInline ? 'inline' : 'attachment';
     res.setHeader('Content-Type', file.mimeType);
     res.setHeader('Content-Length', String(file.data.length));
-    res.setHeader(
-      'Content-Disposition',
-      `${disposition}; filename="${file.fileName.replace(/"/g, '')}"`,
-    );
+    res.setHeader('Content-Disposition', buildSafeContentDisposition(disposition, file.fileName));
     res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader(
+      'Content-Security-Policy',
+      disposition === 'attachment'
+        ? "default-src 'none'; sandbox"
+        : "default-src 'none'; object-src 'self'; img-src 'self'; frame-ancestors 'self'",
+    );
     res.setHeader('Cache-Control', 'private, no-store, max-age=0');
     res.send(file.data);
   }
@@ -3094,6 +3403,7 @@ export class AdminAdvocatesController {
       docId,
       req.principal!.userId,
       'ADMIN',
+      req.principal!.sessionId,
     );
     return { success: true, data };
   }

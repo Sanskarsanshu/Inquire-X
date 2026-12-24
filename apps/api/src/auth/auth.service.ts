@@ -1269,7 +1269,12 @@ export class AuthService {
       });
     } else {
       // 2. Link by verified email or create new account (NEVER auto-grant ADMIN!)
-      const existingUser = await this.prisma.user.findUnique({ where: { email } });
+      const existingUser = await this.prisma.user.findUnique({
+        where: { email },
+        include: {
+          roleAssignments: { where: { revokedAt: null }, include: { role: true } },
+        },
+      });
       if (existingUser) {
         if (
           existingUser.accountStatus === 'SUSPENDED' ||
@@ -1281,21 +1286,80 @@ export class AuthService {
             message: 'Account is not active.',
           });
         }
+
+        // Block ADMIN accounts BEFORE creating any authIdentity or mutating credentials
+        const existingRoles = existingUser.roleAssignments.map((ra) => ra.role.code);
+        if (existingRoles.includes('ADMIN')) {
+          throw new ForbiddenException({
+            code: 'ADMIN_OAUTH_FORBIDDEN',
+            message:
+              'Administrator accounts must sign in with email, password, and MFA at /admin/login.',
+          });
+        }
+
         userId = existingUser.id;
-        await this.prisma.authIdentity.create({
-          data: {
-            userId,
-            provider: 'GOOGLE',
-            providerSubject: profile.sub,
-            providerEmail: email,
-            providerEmailVerified: true,
-            lastUsedAt: new Date(),
-          },
+        const wasUnverifiedPasswordAccount =
+          !existingUser.emailVerifiedAt && Boolean(existingUser.passwordHash);
+
+        await this.prisma.$transaction(async (tx) => {
+          await tx.authIdentity.create({
+            data: {
+              userId,
+              provider: 'GOOGLE',
+              providerSubject: profile.sub!,
+              providerEmail: email,
+              providerEmailVerified: true,
+              lastUsedAt: new Date(),
+            },
+          });
+
+          if (wasUnverifiedPasswordAccount) {
+            // Prevent pre-account-takeover: clear unverified attacker-set password and revoke active sessions
+            await tx.user.update({
+              where: { id: userId },
+              data: {
+                passwordHash: null,
+                emailVerifiedAt: new Date(),
+                lastLoginAt: new Date(),
+              },
+            });
+            await tx.userSession.updateMany({
+              where: { userId, revokedAt: null },
+              data: { revokedAt: new Date() },
+            });
+            await tx.passwordResetToken.updateMany({
+              where: { userId, usedAt: null },
+              data: { usedAt: new Date() },
+            });
+            await tx.emailVerificationToken.updateMany({
+              where: { userId, usedAt: null },
+              data: { usedAt: new Date() },
+            });
+          } else {
+            await tx.user.update({
+              where: { id: userId },
+              data: {
+                lastLoginAt: new Date(),
+                emailVerifiedAt: existingUser.emailVerifiedAt ?? new Date(),
+              },
+            });
+          }
         });
-        await this.prisma.user.update({
-          where: { id: userId },
-          data: { lastLoginAt: new Date(), emailVerifiedAt: existingUser.emailVerifiedAt ?? new Date() },
-        });
+
+        if (wasUnverifiedPasswordAccount) {
+          await this.audit.record({
+            actorUserId: userId,
+            actorRoleSnapshot: existingRoles[0] ?? 'USER',
+            action: 'GOOGLE_OAUTH_UNVERIFIED_PASSWORD_CLEARED',
+            resourceType: 'AUTH_SESSION',
+            resourceId: userId,
+            outcome: 'SUCCESS',
+            reasonCode: 'PRE_TAKEOVER_MITIGATION',
+            requestId: meta.requestId,
+            ip: meta.ip,
+            userAgent: meta.userAgent,
+          });
+        }
       } else {
         const isAdvocate = stored.portal === 'advocate';
         const userRole = await this.ensureRole('USER');

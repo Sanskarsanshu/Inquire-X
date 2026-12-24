@@ -5,6 +5,7 @@ import jwt from 'jsonwebtoken';
 import { AccountStatus } from '@prisma/client';
 import { PrismaService } from '../prisma/prisma.module';
 import { ACCESS_COOKIE } from '../common/cookies.util';
+import { timingSafeEqualStr } from '../common/crypto.util';
 
 interface AccessPayload {
   sub: string;
@@ -126,8 +127,17 @@ export class RealtimeService {
     });
 
     // Authenticate Socket.IO handshake using HTTP-only access cookie + live Neon session
+    const internalProxySecret = (process.env.INTERNAL_PROXY_SECRET || '').trim();
     io.use(async (socket, next) => {
       try {
+        if (internalProxySecret) {
+          const rawProxyHeader = socket.handshake.headers['x-inquirex-proxy-secret'];
+          const providedSecret = typeof rawProxyHeader === 'string' ? rawProxyHeader : '';
+          if (!providedSecret || !timingSafeEqualStr(providedSecret, internalProxySecret)) {
+            next(new Error('Direct origin access forbidden'));
+            return;
+          }
+        }
         const origin = socket.handshake.headers.origin;
         if (origin && !allowedOrigins.has(origin)) {
           next(new Error('Forbidden origin'));
