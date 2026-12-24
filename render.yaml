@@ -21,7 +21,7 @@ services:
     runtime: node
     plan: free
     rootDir: .
-    buildCommand: pnpm install --frozen-lockfile --prod=false && pnpm --filter @inquire-x/api run prisma:generate && pnpm --filter @inquire-x/api build && pnpm --filter @inquire-x/api run db:migrate:deploy
+    buildCommand: export NODE_OPTIONS="--max-old-space-size=1536" && pnpm install --frozen-lockfile --prod=false && pnpm --filter @inquire-x/api run prisma:generate && pnpm --filter @inquire-x/api build && pnpm --filter @inquire-x/api run db:migrate:deploy
     startCommand: pnpm --filter @inquire-x/api start
     healthCheckPath: /health/ready
     envVars:
