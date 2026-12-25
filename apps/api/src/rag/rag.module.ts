@@ -55,6 +55,7 @@ import { chunkLegalDocument } from './legal-chunker.util';
 import {
   analyzeLegalQuery,
   extractSectionIdentifiers,
+  shouldTriggerCrossLingualFallback,
 } from './query-understanding.util';
 import { ObjectStorageService } from './storage.service';
 
@@ -492,6 +493,7 @@ export class RagService {
 
     const sourceCode = targetLanguage === 'hi' ? 'en-IN' : 'hi-IN';
     const targetCode = targetLanguage === 'hi' ? 'hi-IN' : 'en-IN';
+    const startedMs = Date.now();
     try {
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 15_000);
@@ -510,12 +512,38 @@ export class RagService {
           }),
           signal: controller.signal,
         });
+        const latencyMs = Date.now() - startedMs;
         if (!res.ok) {
+          this.apiUsage.record({
+            provider: 'SARVAM_AI',
+            service: 'translate',
+            envKeyName: 'SARVAM_API_KEY',
+            model: 'mayura:v1',
+            statusCode: res.status,
+            success: false,
+            latencyMs,
+            inputUnits: text.length,
+            unitType: 'chars',
+            errorCode: `HTTP_${res.status}`,
+          });
           this.logger.warn(`Sarvam translate HTTP ${res.status}`);
           return null;
         }
         const json = (await res.json()) as { translated_text?: string };
-        return json.translated_text?.trim() || null;
+        const translated = json.translated_text?.trim() || null;
+        this.apiUsage.record({
+          provider: 'SARVAM_AI',
+          service: 'translate',
+          envKeyName: 'SARVAM_API_KEY',
+          model: 'mayura:v1',
+          statusCode: res.status,
+          success: Boolean(translated),
+          latencyMs,
+          inputUnits: text.length,
+          outputUnits: translated?.length ?? 0,
+          unitType: 'chars',
+        });
+        return translated;
       } finally {
         clearTimeout(timer);
       }
@@ -525,6 +553,52 @@ export class RagService {
       );
       return null;
     }
+  }
+
+  /**
+   * Translates a short user search query for adaptive cross-lingual retrieval fallback ONLY
+   * when first-pass retrieval was weak AND opposite-language documents exist.
+   * Uses an LRU cache so repeated queries consume ZERO extra Sarvam translation tokens.
+   */
+  private async translateQueryForCrossLingualSearch(
+    rawQuery: string,
+    targetLanguage: 'en' | 'hi',
+  ): Promise<string | null> {
+    const trimmed = rawQuery.trim().slice(0, 400);
+    if (!trimmed) return null;
+
+    // Deterministic zero-token statutory keyword normalization before calling translate
+    const preNormalized =
+      targetLanguage === 'en'
+        ? trimmed
+            .replace(/अनुच्छेद\s*(\d+[A-Za-z0-9()\-]*)/gi, 'Article $1')
+            .replace(/धारा\s*(\d+[A-Za-z0-9()\-]*)/gi, 'Section $1')
+        : trimmed
+            .replace(/\b(?:Article|Art\.?)\s*(\d+[A-Za-z0-9()\-]*)/gi, 'अनुच्छेद $1')
+            .replace(/\b(?:Section|Sec\.?)\s*(\d+[A-Za-z0-9()\-]*)/gi, 'धारा $1');
+
+    const cacheKey = crypto
+      .createHash('sha256')
+      .update(`rag-q:${targetLanguage}:${preNormalized.toLowerCase()}`)
+      .digest('hex');
+
+    const cached = this.translationCache.get(cacheKey);
+    if (cached) {
+      return cached;
+    }
+
+    const translated = await this.sarvamMayuraTranslate(preNormalized, targetLanguage);
+    const cleaned = (translated || '').trim();
+    if (!cleaned || cleaned.toLowerCase() === trimmed.toLowerCase()) {
+      return null;
+    }
+
+    if (this.translationCache.size >= 500) {
+      const oldest = this.translationCache.keys().next().value;
+      if (oldest) this.translationCache.delete(oldest);
+    }
+    this.translationCache.set(cacheKey, cleaned);
+    return cleaned;
   }
 
   async translateText(
@@ -1279,13 +1353,67 @@ export class RagService {
   }) {
     if (GREETING_RE.test(params.question)) return null;
 
-    // BGE-M3 is natively multilingual (English + Hindi + Hinglish): query directly without forced translation!
-    const retrievalRes = await this.hybridRetrieval.retrieveKnowledgeBase({
+    // Pass 1: Direct multilingual hybrid retrieval (ZERO translation API tokens by default)
+    let retrievalRes = await this.hybridRetrieval.retrieveKnowledgeBase({
       query: params.question,
       detectedLanguage: params.language,
       allowedAudiences: params.allowedAudiences,
       actorRole: params.actorRole,
     });
+
+    const combinedSectionRefs = [...retrievalRes.analyzed.sectionRefs];
+
+    // Pass 2 (Adaptive Token-Saving Cross-Lingual Fallback):
+    // ONLY runs if published books exist AND Pass 1 was weak/incomplete AND opposite-language
+    // published books actually exist in Neon. Skips completely (0 extra tokens) whenever
+    // same-language retrieval already returned strong context!
+    if (retrievalRes.totalPublishedDocs > 0) {
+      const bestDenseScore = retrievalRes.hits.reduce(
+        (max, h) => Math.max(max, h.denseScore ?? 0),
+        0,
+      );
+      const preliminaryDecision = shouldTriggerCrossLingualFallback({
+        queryLanguage: params.language,
+        hitCount: retrievalRes.hits.length,
+        bestDenseScore,
+        keywordHitCount: retrievalRes.keywordCount,
+        otherLanguageContentExists: true,
+      });
+
+      if (preliminaryDecision.trigger && preliminaryDecision.targetLanguage) {
+        const otherLangExists = await this.hybridRetrieval.hasPublishedChunksInLanguage(
+          params.allowedAudiences,
+          preliminaryDecision.targetLanguage,
+        );
+        const finalDecision = shouldTriggerCrossLingualFallback({
+          queryLanguage: params.language,
+          hitCount: retrievalRes.hits.length,
+          bestDenseScore,
+          keywordHitCount: retrievalRes.keywordCount,
+          otherLanguageContentExists: otherLangExists,
+        });
+
+        if (finalDecision.trigger && finalDecision.targetLanguage) {
+          const mirrorQuery = await this.translateQueryForCrossLingualSearch(
+            params.question,
+            finalDecision.targetLanguage,
+          );
+          if (mirrorQuery) {
+            this.logger.log(
+              `Cross-lingual KB fallback triggered (${finalDecision.reason}): ${params.language} -> ${finalDecision.targetLanguage}`,
+            );
+            const mirrorRes = await this.hybridRetrieval.retrieveKnowledgeBase({
+              query: mirrorQuery,
+              detectedLanguage: finalDecision.targetLanguage,
+              allowedAudiences: params.allowedAudiences,
+              actorRole: params.actorRole,
+            });
+            combinedSectionRefs.push(...mirrorRes.analyzed.sectionRefs);
+            retrievalRes = this.hybridRetrieval.mergeHybridResults(retrievalRes, mirrorRes);
+          }
+        }
+      }
+    }
 
     if (retrievalRes.hits.length === 0) {
       await this.hybridRetrieval.recordRetrievalTelemetry({
@@ -1323,7 +1451,7 @@ export class RagService {
         Boolean(c.chunkId && allowedChunkIds.has(c.chunkId)) &&
         Boolean(c.documentId && allowedDocIds.has(c.documentId)),
     );
-    const querySectionIds = extractSectionIdentifiers(retrievalRes.analyzed.sectionRefs);
+    const querySectionIds = extractSectionIdentifiers(combinedSectionRefs);
     const kbDisclaimer =
       params.language === 'hi'
         ? 'अस्वीकरण: यह उत्तर Inquire-X के प्रकाशित कानूनी ज्ञान आधार (Knowledge Base) के उद्धरणों पर आधारित है। यह सामान्य कानूनी जानकारी है, औपचारिक कानूनी सलाह नहीं।'
@@ -1711,6 +1839,63 @@ export class RagService {
       detectedLanguage: language,
       topK: 5,
     });
+
+    // Adaptive Token-Saving Cross-Lingual Fallback for Private Docs:
+    // Only triggers when Pass 1 was weak/incomplete AND attached private files contain opposite-language text
+    if (!isSummaryQuery) {
+      const bestPrivDense = selectedHits.reduce((max, h) => Math.max(max, h.denseScore ?? 0), 0);
+      const privKeywordHits = selectedHits.filter((h) => h.channels.includes('keyword')).length;
+      const prePrivDecision = shouldTriggerCrossLingualFallback({
+        queryLanguage: language,
+        hitCount: selectedHits.length,
+        bestDenseScore: bestPrivDense,
+        keywordHitCount: privKeywordHits,
+        otherLanguageContentExists: true,
+        minHits: 2,
+        minStrongDense: 0.6,
+      });
+
+      if (prePrivDecision.trigger && prePrivDecision.targetLanguage) {
+        const hasOppositePriv = await this.hybridRetrieval.hasPrivateChunksInLanguage(
+          ownerUserId,
+          docIds,
+          prePrivDecision.targetLanguage,
+        );
+        if (hasOppositePriv) {
+          const mirrorPrivQuery = await this.translateQueryForCrossLingualSearch(
+            question,
+            prePrivDecision.targetLanguage,
+          );
+          if (mirrorPrivQuery) {
+            const mirrorPrivHits = await this.hybridRetrieval.retrievePrivateDocuments({
+              ownerUserId,
+              documentIds: docIds,
+              query: mirrorPrivQuery,
+              detectedLanguage: prePrivDecision.targetLanguage,
+              topK: 5,
+            });
+            if (mirrorPrivHits.length > 0) {
+              const mergedPriv = new Map<string, PrivateChunkHit>();
+              for (const h of [...selectedHits, ...mirrorPrivHits]) {
+                const ex = mergedPriv.get(h.chunkId);
+                if (!ex || h.score > ex.score) {
+                  mergedPriv.set(h.chunkId, {
+                    ...h,
+                    denseScore: Math.max(ex?.denseScore ?? 0, h.denseScore ?? 0),
+                    channels: Array.from(
+                      new Set([...(ex?.channels ?? []), ...h.channels]),
+                    ) as ('dense' | 'keyword')[],
+                  });
+                }
+              }
+              selectedHits = Array.from(mergedPriv.values())
+                .sort((a, b) => b.score - a.score)
+                .slice(0, 5);
+            }
+          }
+        }
+      }
+    }
 
     // Summary queries ("Summarize this document") load leading chunks when no keyword/semantic hit was needed
     if (selectedHits.length === 0 && isSummaryQuery) {

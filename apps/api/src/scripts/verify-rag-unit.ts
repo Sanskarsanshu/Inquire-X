@@ -7,6 +7,7 @@ import {
   analyzeLegalQuery,
   buildSafeTsQueryString,
   extractSectionIdentifiers,
+  shouldTriggerCrossLingualFallback,
 } from '../rag/query-understanding.util';
 
 // 1. Legal-aware hierarchical chunking preserves Chapters, Sections, Subsections, Tables, and Page Ranges
@@ -96,4 +97,60 @@ assert.deepEqual(extractSectionIdentifiers(qFake.sectionRefs), ['999z']);
 
 assert.ok(estimateTokens('Section 138 Negotiable Instruments Act 1881') >= 5);
 
-console.log('ALL RAG UNIT TESTS PASSED (Legal Chunker + Table Preservation + Query Understanding + FTS Builder)!');
+// 5. Adaptive token-saving cross-lingual fallback gate
+// 5a. Strong same-language Hindi book match -> MUST NOT translate (0 extra API tokens)
+const dStrongHi = shouldTriggerCrossLingualFallback({
+  queryLanguage: 'hi',
+  hitCount: 5,
+  bestDenseScore: 0.74,
+  keywordHitCount: 6,
+  otherLanguageContentExists: true,
+});
+assert.equal(dStrongHi.trigger, false);
+assert.equal(dStrongHi.reason, 'PRIMARY_CONTEXT_SUFFICIENT');
+
+// 5b. Strong same-language English book match -> MUST NOT translate (0 extra API tokens)
+const dStrongEn = shouldTriggerCrossLingualFallback({
+  queryLanguage: 'en',
+  hitCount: 6,
+  bestDenseScore: 0.72,
+  keywordHitCount: 8,
+  otherLanguageContentExists: true,
+});
+assert.equal(dStrongEn.trigger, false);
+assert.equal(dStrongEn.reason, 'PRIMARY_CONTEXT_SUFFICIENT');
+
+// 5c. Weak Hindi match, NO English books uploaded -> MUST NOT translate (0 extra API tokens)
+const dNoOtherBook = shouldTriggerCrossLingualFallback({
+  queryLanguage: 'hi',
+  hitCount: 0,
+  bestDenseScore: 0,
+  keywordHitCount: 0,
+  otherLanguageContentExists: false,
+});
+assert.equal(dNoOtherBook.trigger, false);
+assert.equal(dNoOtherBook.reason, 'NO_OTHER_LANGUAGE_BOOKS');
+
+// 5d. Hindi query against English-only Constitution (0 keyword hits / low dense / <3 hits) -> TRIGGERS hi->en
+const dTriggerEn = shouldTriggerCrossLingualFallback({
+  queryLanguage: 'hi',
+  hitCount: 2,
+  bestDenseScore: 0.51,
+  keywordHitCount: 0,
+  otherLanguageContentExists: true,
+});
+assert.equal(dTriggerEn.trigger, true);
+assert.equal(dTriggerEn.targetLanguage, 'en');
+
+// 5e. English query against Hindi-only book (0 hits, Hindi book exists) -> TRIGGERS en->hi
+const dTriggerHi = shouldTriggerCrossLingualFallback({
+  queryLanguage: 'en',
+  hitCount: 0,
+  bestDenseScore: 0.35,
+  keywordHitCount: 0,
+  otherLanguageContentExists: true,
+});
+assert.equal(dTriggerHi.trigger, true);
+assert.equal(dTriggerHi.targetLanguage, 'hi');
+
+console.log('ALL RAG UNIT TESTS PASSED (Legal Chunker + Table Preservation + Query Understanding + FTS Builder + Adaptive Cross-Lingual Gate)!');

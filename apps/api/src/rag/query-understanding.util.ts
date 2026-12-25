@@ -140,3 +140,69 @@ export function buildSafeTsQueryString(analyzed: AnalyzedLegalQuery): string {
   if (lexemes.length === 0) return '';
   return lexemes.slice(0, 16).join(' | ');
 }
+
+export interface CrossLingualFallbackDecision {
+  trigger: boolean;
+  targetLanguage: 'en' | 'hi' | null;
+  reason:
+    | 'PRIMARY_CONTEXT_SUFFICIENT'
+    | 'NO_OTHER_LANGUAGE_BOOKS'
+    | 'INSUFFICIENT_HITS'
+    | 'LOW_DENSE_SIMILARITY'
+    | 'ZERO_KEYWORD_MATCH';
+}
+
+/**
+ * Adaptive token-saving gate for cross-lingual query translation.
+ * Only triggers translation + second-pass retrieval when:
+ *   1. Published/private documents actually exist in the opposite language, AND
+ *   2. First-pass retrieval was weak/incomplete (too few hits, low cosine similarity, or zero FTS match).
+ *
+ * When a same-language book already yields strong context (e.g. >=3 hits, dense >=0.62, keyword >0),
+ * or when no opposite-language document exists, this returns trigger=false (ZERO extra API tokens).
+ */
+export function shouldTriggerCrossLingualFallback(params: {
+  queryLanguage: 'en' | 'hi' | 'mixed';
+  hitCount: number;
+  bestDenseScore: number;
+  keywordHitCount: number;
+  otherLanguageContentExists: boolean;
+  minHits?: number;
+  minStrongDense?: number;
+}): CrossLingualFallbackDecision {
+  const targetLanguage: 'en' | 'hi' =
+    params.queryLanguage === 'hi' || params.queryLanguage === 'mixed' ? 'en' : 'hi';
+  const minHits = params.minHits ?? Math.max(1, Number(process.env.RAG_CROSSLINGUAL_MIN_HITS || 3));
+  const minStrongDense =
+    params.minStrongDense ?? Number(process.env.RAG_CROSSLINGUAL_STRONG_DENSE || 0.62);
+
+  // Fast exit 1: Same-language retrieval already produced strong, complete context -> 0 extra tokens
+  if (
+    params.hitCount >= minHits &&
+    params.bestDenseScore >= minStrongDense &&
+    params.keywordHitCount > 0
+  ) {
+    return {
+      trigger: false,
+      targetLanguage: null,
+      reason: 'PRIMARY_CONTEXT_SUFFICIENT',
+    };
+  }
+
+  // Fast exit 2: No documents exist in the opposite language -> translating cannot help -> 0 extra tokens
+  if (!params.otherLanguageContentExists) {
+    return {
+      trigger: false,
+      targetLanguage: null,
+      reason: 'NO_OTHER_LANGUAGE_BOOKS',
+    };
+  }
+
+  if (params.hitCount < minHits) {
+    return { trigger: true, targetLanguage, reason: 'INSUFFICIENT_HITS' };
+  }
+  if (params.keywordHitCount === 0) {
+    return { trigger: true, targetLanguage, reason: 'ZERO_KEYWORD_MATCH' };
+  }
+  return { trigger: true, targetLanguage, reason: 'LOW_DENSE_SIMILARITY' };
+}

@@ -69,6 +69,7 @@ export interface PrivateChunkHit {
   sectionHeading: string | null;
   content: string;
   score: number;
+  denseScore?: number;
   channels: ('dense' | 'keyword')[];
 }
 
@@ -128,6 +129,122 @@ export class HybridRetrievalService {
 
   invalidatePublicCache(): void {
     this.publicQueryCache.clear();
+  }
+
+  /**
+   * Fast 1-row indexed SQL check: verifies whether any active PUBLISHED KB chunks exist
+   * in the opposite language before ever spending a translation API call.
+   */
+  async hasPublishedChunksInLanguage(
+    allowedAudiences: KnowledgeBaseAudience[],
+    targetLanguage: 'en' | 'hi',
+  ): Promise<boolean> {
+    if (allowedAudiences.length === 0) return false;
+    const audienceLiterals = allowedAudiences.map((a) => String(a));
+    const langList = targetLanguage === 'en' ? ['en', 'mixed'] : ['hi', 'mixed'];
+    try {
+      const rows = await this.prisma.$queryRaw<{ found: number }[]>(Prisma.sql`
+        SELECT 1 AS found
+        FROM inquire_x.knowledge_base_chunks c
+        INNER JOIN inquire_x.knowledge_base_documents d
+          ON d.id = c.document_id
+         AND d.active_version_id = c.version_id
+        WHERE d.status = 'PUBLISHED'
+          AND d.audience::text = ANY(${audienceLiterals}::text[])
+          AND c.audience::text = ANY(${audienceLiterals}::text[])
+          AND c.language = ANY(${langList}::text[])
+        LIMIT 1
+      `);
+      return rows.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Checks whether any attached private document chunks contain text in the opposite script
+   * (Devanagari for 'hi', Latin letters for 'en') — scoped strictly to ownerUserId & documentIds.
+   */
+  async hasPrivateChunksInLanguage(
+    ownerUserId: string,
+    documentIds: string[],
+    targetLanguage: 'en' | 'hi',
+  ): Promise<boolean> {
+    if (documentIds.length === 0) return false;
+    const regex = targetLanguage === 'hi' ? '[\\u0900-\\u097F]{3,}' : '[A-Za-z]{4,}';
+    try {
+      const rows = await this.prisma.$queryRaw<{ found: number }[]>(Prisma.sql`
+        SELECT 1 AS found
+        FROM inquire_x.user_document_chunks c
+        WHERE c.owner_user_id = ${ownerUserId}::uuid
+          AND c.document_id = ANY(${documentIds}::uuid[])
+          AND c.content ~ ${regex}
+        LIMIT 1
+      `);
+      return rows.length > 0;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Merges primary-language and cross-lingual mirror retrieval hits, deduplicating by chunkId
+   * and preserving the strongest dense/keyword/RRF evidence across both languages.
+   */
+  mergeHybridResults(
+    primary: HybridRetrievalResult,
+    mirror: HybridRetrievalResult,
+    topKOverride?: number,
+  ): HybridRetrievalResult {
+    const finalTopK = topKOverride ?? this.getConfig().finalTopK;
+    const merged = new Map<string, HybridKbChunkHit>();
+
+    const absorb = (hit: HybridKbChunkHit) => {
+      const existing = merged.get(hit.chunkId);
+      if (!existing) {
+        merged.set(hit.chunkId, { ...hit, channels: [...hit.channels] });
+        return;
+      }
+      const bestDense = Math.max(existing.denseScore ?? 0, hit.denseScore ?? 0);
+      const bestKeyword = Math.max(existing.keywordScore ?? 0, hit.keywordScore ?? 0);
+      const channels = Array.from(new Set([...existing.channels, ...hit.channels])) as (
+        | 'dense'
+        | 'keyword'
+      )[];
+      const combinedScore = Math.max(existing.finalScore, hit.finalScore) + 0.005;
+      merged.set(hit.chunkId, {
+        ...(hit.finalScore > existing.finalScore ? hit : existing),
+        denseScore: bestDense > 0 ? bestDense : null,
+        keywordScore: bestKeyword > 0 ? bestKeyword : null,
+        rrfScore: Math.max(existing.rrfScore, hit.rrfScore),
+        finalScore: combinedScore,
+        channels,
+      });
+    };
+
+    primary.hits.forEach(absorb);
+    mirror.hits.forEach(absorb);
+
+    const hits = Array.from(merged.values())
+      .sort((a, b) => {
+        if (Math.abs(b.finalScore - a.finalScore) > 1e-6) return b.finalScore - a.finalScore;
+        return (b.denseScore ?? 0) - (a.denseScore ?? 0);
+      })
+      .slice(0, finalTopK);
+
+    return {
+      ...primary,
+      hits,
+      denseCount: Math.max(primary.denseCount, mirror.denseCount),
+      keywordCount: primary.keywordCount + mirror.keywordCount,
+      fusedCount: merged.size,
+      rerankedCount: Math.max(primary.rerankedCount, mirror.rerankedCount),
+      rerankerUsed: primary.rerankerUsed || mirror.rerankerUsed,
+      embeddingLatencyMs: primary.embeddingLatencyMs + mirror.embeddingLatencyMs,
+      retrievalLatencyMs: primary.retrievalLatencyMs + mirror.retrievalLatencyMs,
+      rerankLatencyMs: primary.rerankLatencyMs + mirror.rerankLatencyMs,
+      cacheHit: primary.cacheHit && mirror.cacheHit,
+    };
   }
 
   private getConfig() {
@@ -649,6 +766,9 @@ export class HybridRetrievalService {
       const ex = map.get(r.chunk_id);
       if (ex) {
         ex.score += rrf;
+        if (channel === 'dense') {
+          ex.denseScore = Math.max(ex.denseScore ?? 0, Number(r.score));
+        }
         if (!ex.channels.includes(channel)) ex.channels.push(channel);
       } else {
         map.set(r.chunk_id, {
@@ -661,6 +781,7 @@ export class HybridRetrievalService {
           sectionHeading: r.section_heading,
           content: r.content,
           score: rrf,
+          denseScore: channel === 'dense' ? Number(r.score) : denseScoreByChunkId.get(r.chunk_id),
           channels: [channel],
         });
       }
